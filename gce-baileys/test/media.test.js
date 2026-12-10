@@ -487,14 +487,9 @@ test('extractMediaAttachment enforces download timeout, applies EXIF rotation, a
           target: txtTarget,
           tmpBaseDir: tmpBase,
           timeoutMs: 25,
-          downloadMediaFn: async (_msg, _type, opts) =>
+          downloadMediaFn: async () =>
             new Readable({
               read() {},
-              destroy(err, cb) {
-                cb(err);
-              },
-            }).on('error', () => {
-              void opts?.options?.signal;
             }),
         }),
       (err) => err instanceof MediaError && err.code === 'DOWNLOAD_TIMEOUT',
