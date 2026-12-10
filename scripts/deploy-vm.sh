@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploys the Baileys bridge + egress guardrail onto the GCE e2-micro Debian 12 VM via Cloud IAP SSH.
+# Deploys the Baileys bridge + kernel-level nftables egress guardrail onto the GCE e2-micro Debian 12 VM via Cloud IAP SSH.
 # Usage:
 #   PROJECT_ID="whatsapp-ai-bridge-..." \
 #   WEBHOOK_URL="https://whatsapp-ai-worker.<subdomain>.workers.dev/webhook/whatsapp" \
@@ -15,6 +15,34 @@ VM_NAME="${VM_NAME:-whatsapp-baileys-vm}"
 WEBHOOK_URL="${WEBHOOK_URL:?Set WEBHOOK_URL}"
 WEBHOOK_SECRET="${WEBHOOK_SECRET:?Set WEBHOOK_SECRET}"
 
+# Phase 2 AI assistant & media flags (default false for safe staged rollout)
+AI_ENABLED="${AI_ENABLED:-false}"
+AI_MEDIA_ENABLED="${AI_MEDIA_ENABLED:-false}"
+AI_BRIDGE_INSTANCE_ID="${AI_BRIDGE_INSTANCE_ID:-${VM_NAME}}"
+AI_ALLOWLIST_SEED_JSON="${AI_ALLOWLIST_SEED_JSON:-[]}"
+AI_STATE_DB="${AI_STATE_DB:-/var/lib/whatsapp-baileys/assistant.sqlite}"
+
+validate_single_line() {
+  local name="$1"
+  local val="$2"
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+    echo "Error: ${name} must not contain newline or carriage return characters." >&2
+    exit 1
+  fi
+}
+
+format_systemd_env_line() {
+  local name="$1"
+  local val="$2"
+  validate_single_line "$name" "$val"
+  # Escape \, ", `, $ for systemd.exec(5) double-quoted EnvironmentFile values
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  val="${val//\`/\\\`}"
+  val="${val//\$/\\\$}"
+  printf '%s="%s"\n' "$name" "$val"
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -24,16 +52,21 @@ trap 'rm -rf "$TMP_BUNDLE"' EXIT
 cp -r "${REPO_ROOT}/gce-baileys" "${TMP_BUNDLE}/gce-baileys"
 rm -rf "${TMP_BUNDLE}/gce-baileys/node_modules"
 
-cat > "${TMP_BUNDLE}/env" <<EOF
-WEBHOOK_URL=${WEBHOOK_URL}
-WEBHOOK_SECRET=${WEBHOOK_SECRET}
-BAILEYS_AUTH_DIR=/var/lib/whatsapp-baileys/auth
-WEBHOOK_QUEUE_FILE=/var/lib/whatsapp-baileys/queue.jsonl
-QR_FILE=/var/lib/whatsapp-baileys/latest-qr.txt
-LOG_LEVEL=info
-BAILEYS_LOG_LEVEL=warn
-LOG_PRESENCE=false
-EOF
+{
+  format_systemd_env_line "WEBHOOK_URL" "$WEBHOOK_URL"
+  format_systemd_env_line "WEBHOOK_SECRET" "$WEBHOOK_SECRET"
+  format_systemd_env_line "BAILEYS_AUTH_DIR" "/var/lib/whatsapp-baileys/auth"
+  format_systemd_env_line "WEBHOOK_QUEUE_FILE" "/var/lib/whatsapp-baileys/queue.jsonl"
+  format_systemd_env_line "QR_FILE" "/var/lib/whatsapp-baileys/latest-qr.txt"
+  format_systemd_env_line "LOG_LEVEL" "info"
+  format_systemd_env_line "BAILEYS_LOG_LEVEL" "warn"
+  format_systemd_env_line "LOG_PRESENCE" "false"
+  format_systemd_env_line "AI_ENABLED" "$AI_ENABLED"
+  format_systemd_env_line "AI_MEDIA_ENABLED" "$AI_MEDIA_ENABLED"
+  format_systemd_env_line "AI_BRIDGE_INSTANCE_ID" "$AI_BRIDGE_INSTANCE_ID"
+  format_systemd_env_line "AI_ALLOWLIST_SEED_JSON" "$AI_ALLOWLIST_SEED_JSON"
+  format_systemd_env_line "AI_STATE_DB" "$AI_STATE_DB"
+} > "${TMP_BUNDLE}/env"
 
 if [ ! -f "$HOME/.ssh/google_compute_engine" ]; then
   ssh-keygen -t ed25519 -f "$HOME/.ssh/google_compute_engine" -N "" -q
@@ -43,7 +76,7 @@ echo "==> Copying gce-baileys bundle to VM via IAP tunnel..."
 "$GCLOUD" compute scp --quiet --tunnel-through-iap --project="$PROJECT_ID" --zone="$ZONE" \
   --recurse "${TMP_BUNDLE}/gce-baileys" "${TMP_BUNDLE}/env" "${VM_NAME}:/tmp/whatsapp-deploy/"
 
-echo "==> Provisioning Node 22, 1GB swap, systemd services, and 800 MiB egress guardrail on VM..."
+echo "==> Provisioning OS packages, Node 22, 1GB swap, systemd services, and kernel nftables egress guardrail on VM..."
 "$GCLOUD" compute ssh --quiet --tunnel-through-iap --project="$PROJECT_ID" --zone="$ZONE" "$VM_NAME" --command '
 set -euo pipefail
 export PATH="$PATH:/sbin:/usr/sbin"
@@ -59,6 +92,19 @@ if ! swapon --show | grep -q "/swapfile"; then
   fi
 fi
 
+# Install required Debian 12 OS packages over IPv6 (only if missing)
+MISSING_PKGS=()
+for pkg in poppler-utils ffmpeg nftables; do
+  if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+    MISSING_PKGS+=("$pkg")
+  fi
+done
+if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+  echo "==> Installing missing OS packages via IPv6 apt-get: ${MISSING_PKGS[*]}"
+  sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::ForceIPv6=true update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::ForceIPv6=true install -y --no-install-recommends "${MISSING_PKGS[@]}"
+fi
+
 # Install Node 22 LTS from nodejs.org (works cleanly over IPv6) if node < 20 or missing
 if ! command -v node >/dev/null 2>&1 || [ "$(node -p "process.versions.node.split(\".\")[0]")" -lt 20 ]; then
   NODE_VER="v22.20.0"
@@ -72,12 +118,15 @@ if ! id -u whatsapp >/dev/null 2>&1; then
   sudo useradd --system --home /var/lib/whatsapp-baileys --shell /usr/sbin/nologin whatsapp
 fi
 
+# Preserve /var/lib/whatsapp-baileys/auth, assistant.sqlite, and existing Phase 1 egress state
 sudo mkdir -p /opt/whatsapp-baileys /etc/whatsapp-baileys /var/lib/whatsapp-baileys/auth /var/lib/whatsapp-egress
 sudo rm -rf /opt/whatsapp-baileys/src /opt/whatsapp-baileys/test
 sudo cp -r /tmp/whatsapp-deploy/gce-baileys/* /opt/whatsapp-baileys/
 sudo mv /tmp/whatsapp-deploy/env /etc/whatsapp-baileys/env
 sudo chmod 600 /etc/whatsapp-baileys/env
 sudo chown -R whatsapp:whatsapp /var/lib/whatsapp-baileys /opt/whatsapp-baileys
+sudo chown root:root /var/lib/whatsapp-egress
+sudo chmod 755 /var/lib/whatsapp-egress
 sudo chmod 750 /etc/whatsapp-baileys
 sudo chown root:whatsapp /etc/whatsapp-baileys /etc/whatsapp-baileys/env
 sudo chmod 640 /etc/whatsapp-baileys/env
@@ -97,10 +146,16 @@ sudo cp /opt/whatsapp-baileys/systemd/whatsapp-egress-guard.service /etc/systemd
 sudo cp /opt/whatsapp-baileys/systemd/whatsapp-egress-guard.timer /etc/systemd/system/whatsapp-egress-guard.timer
 
 sudo systemctl daemon-reload
+sudo systemctl enable whatsapp-egress-guard.service
 sudo systemctl enable --now whatsapp-egress-guard.timer
-sudo systemctl enable --now whatsapp-baileys.service
-sudo systemctl restart whatsapp-baileys.service
+sudo systemctl start whatsapp-egress-guard.service
+sudo systemctl enable whatsapp-baileys.service
+if [ ! -f /var/lib/whatsapp-egress/app-egress-blocked ]; then
+  sudo systemctl restart whatsapp-baileys.service
+else
+  echo "==> App egress is blocked for the current Pacific billing month (/var/lib/whatsapp-egress/app-egress-blocked); skipping Baileys start."
+fi
 
 rm -rf /tmp/whatsapp-deploy
-sudo systemctl status whatsapp-baileys.service --no-pager -l | head -n 25
+sudo systemctl status whatsapp-baileys.service --no-pager -l | head -n 25 || true
 '

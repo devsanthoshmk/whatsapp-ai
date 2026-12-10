@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { jidNormalizedUser } from '@whiskeysockets/baileys';
 
 /**
  * Deterministic idempotency ID so retries never duplicate rows in Cloudflare D1.
@@ -9,6 +10,129 @@ export function deterministicId(...parts) {
     .update(parts.map((p) => String(p ?? '')).join('|'))
     .digest('hex')
     .slice(0, 32);
+}
+
+/**
+ * Truncates a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs.
+ */
+export function truncateUtf8(text, maxBytes) {
+  if (typeof text !== 'string' || maxBytes <= 0) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let bytes = 0;
+  let out = '';
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+/**
+ * Normalizes a WhatsApp JID (strips device/agent suffixes and normalizes @c.us -> @s.whatsapp.net).
+ */
+export function normalizeJid(jid) {
+  if (typeof jid !== 'string' || jid.length === 0 || !jid.includes('@')) {
+    return null;
+  }
+  const normalized = jidNormalizedUser(jid);
+  return normalized || null;
+}
+
+/**
+ * Normalizes a policy allowlist/denylist entry (accepts JIDs or raw phone numbers).
+ */
+export function normalizePolicyJid(entry) {
+  if (typeof entry !== 'string') return null;
+  const trimmed = entry.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('@')) {
+    return normalizeJid(trimmed);
+  }
+  const digits = trimmed.replace(/[^\d]/g, '');
+  if (!digits) return null;
+  return `${digits}@s.whatsapp.net`;
+}
+
+export function isIgnoredChatJid(jid) {
+  if (typeof jid !== 'string' || !jid) return true;
+  return (
+    jid === 'status@broadcast' ||
+    jid.endsWith('@broadcast') ||
+    jid.endsWith('@newsletter') ||
+    jid === '0@c.us' ||
+    jid === 'server@c.us' ||
+    jid.endsWith('@bot')
+  );
+}
+
+export function toEpochMs(rawTs, fallbackMs = Date.now()) {
+  if (rawTs == null) return fallbackMs;
+  const val = typeof rawTs?.toNumber === 'function' ? rawTs.toNumber() : Number(rawTs);
+  if (!Number.isFinite(val) || val <= 0) return fallbackMs;
+  return val > 1e12 ? Math.trunc(val) : Math.trunc(val * 1000);
+}
+
+/**
+ * Detects view-once or disappearing/ephemeral WhatsApp messages across wrapper layers.
+ */
+export function isViewOnceOrEphemeral(messageContent) {
+  let cur = messageContent;
+  for (let depth = 0; depth < 8 && cur && typeof cur === 'object'; depth++) {
+    if (
+      cur.ephemeralMessage ||
+      cur.viewOnceMessage ||
+      cur.viewOnceMessageV2 ||
+      cur.viewOnceMessageV2Extension ||
+      Number(cur.messageContextInfo?.ephemeralExpiration ?? 0) > 0
+    ) {
+      return true;
+    }
+
+    for (const key of [
+      'imageMessage',
+      'videoMessage',
+      'audioMessage',
+      'documentMessage',
+      'stickerMessage',
+      'extendedTextMessage',
+      'ptvMessage',
+    ]) {
+      const inner = cur[key];
+      if (!inner || typeof inner !== 'object') continue;
+      if (inner.viewOnce) return true;
+      if (Number(inner.contextInfo?.expiration ?? 0) > 0) return true;
+    }
+
+    const next =
+      cur.deviceSentMessage?.message ??
+      cur.documentWithCaptionMessage?.message ??
+      cur.associatedChildMessage?.message ??
+      cur.groupStatusMessage?.message ??
+      cur.groupStatusMessageV2?.message ??
+      cur.editedMessage?.message?.protocolMessage?.editedMessage ??
+      cur.editedMessage?.message;
+    if (!next) break;
+    cur = next;
+  }
+  return false;
+}
+
+/**
+ * Unwraps non-ephemeral/non-view-once containers (deviceSentMessage, documentWithCaptionMessage, etc.).
+ */
+export function unwrapSafeMessageContent(messageContent) {
+  let cur = messageContent;
+  for (let depth = 0; depth < 6 && cur && typeof cur === 'object'; depth++) {
+    const next =
+      cur.deviceSentMessage?.message ??
+      cur.documentWithCaptionMessage?.message ??
+      cur.associatedChildMessage?.message;
+    if (!next) break;
+    cur = next;
+  }
+  return cur;
 }
 
 /**
@@ -177,7 +301,12 @@ export function normalizeMessagesUpdate(updates) {
     const status = typeof rawStatus === 'number' ? STATUS_MAP[rawStatus] ?? String(rawStatus) : null;
     const editedMsg = u.update?.message?.editedMessage?.message;
     const editedText =
-      editedMsg?.conversation ?? editedMsg?.extendedTextMessage?.text ?? null;
+      editedMsg?.conversation ??
+      editedMsg?.extendedTextMessage?.text ??
+      editedMsg?.imageMessage?.caption ??
+      editedMsg?.videoMessage?.caption ??
+      editedMsg?.documentMessage?.caption ??
+      null;
 
     return {
       id: deterministicId('messages.update', chatJid, messageId, status, editedText, nowMs),

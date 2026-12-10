@@ -1,8 +1,9 @@
 [Unit]
 Description=WhatsApp Baileys Webhook Bridge (IPv6 Always-Free)
-After=network-online.target
+After=network-online.target whatsapp-egress-guard.service
 Wants=network-online.target
-ConditionPathExists=!/var/lib/whatsapp-egress/tripped-%Y-%m
+Requires=whatsapp-egress-guard.service
+ConditionPathExists=!/var/lib/whatsapp-egress/app-egress-blocked
 
 [Service]
 Type=simple
