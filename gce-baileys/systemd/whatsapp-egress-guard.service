@@ -1,6 +1,12 @@
 [Unit]
-Description=Check monthly network egress and enforce 800 MiB ₹0 guardrail
+Description=Enforce kernel-level nftables monthly egress guardrail (700 MiB app + 32 MiB IAP SSH)
+After=network-online.target
+Wants=network-online.target
+Before=whatsapp-baileys.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/egress-guard.sh
+
+[Install]
+WantedBy=multi-user.target

@@ -1,10 +1,10 @@
 [Unit]
-Description=Run WhatsApp egress guardrail every 5 minutes
+Description=Run WhatsApp egress guardrail every 2 minutes
 
 [Timer]
-OnBootSec=1min
-OnUnitActiveSec=5min
-AccuracySec=30s
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
 
 [Install]
 WantedBy=timers.target
