@@ -3,6 +3,66 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 /**
+ * Computes V2 HMAC-SHA256 signature over `v2\nPOST\n${pathname}\n${timestamp}\n${rawBody}`.
+ */
+export function signWebhookV2({ webhookSecret, pathname, timestamp, rawBody }) {
+  const canonical = `v2\nPOST\n${pathname}\n${timestamp}\n${rawBody}`;
+  const hmac = crypto.createHmac('sha256', webhookSecret);
+  hmac.update(canonical);
+  return `sha256=${hmac.digest('hex')}`;
+}
+
+/**
+ * Sends a signed V2 JSON POST request to a Cloudflare Worker `/bridge/v2/*` endpoint.
+ */
+export async function postSignedV2Json({
+  url,
+  webhookSecret,
+  body,
+  timeoutMs = 15_000,
+  fetchFn = fetch,
+  nowFn = Date.now,
+}) {
+  const parsedUrl = new URL(url);
+  const rawBody = JSON.stringify(body);
+  const timestamp = String(nowFn());
+  const signature = signWebhookV2({
+    webhookSecret,
+    pathname: parsedUrl.pathname,
+    timestamp,
+    rawBody,
+  });
+
+  const res = await fetchFn(url, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-webhook-timestamp': timestamp,
+      'x-webhook-signature': signature,
+    },
+    body: rawBody,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  const rawText = await res.text().catch(() => '');
+  let data = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+  }
+
+  return {
+    ok: res.ok,
+    status: res.status,
+    rawText,
+    data,
+  };
+}
+
+/**
  * Signed HMAC-SHA256 webhook dispatcher with batching and an on-disk retry queue
  * so transient Worker or network blips never drop WhatsApp events.
  */
