@@ -4,18 +4,31 @@ compatibility_date = "2025-04-01"
 workers_dev = true
 
 [vars]
-# Self-imposed daily ceilings well below Cloudflare Free Plan limits (100k writes/day, 100k req/day)
-MAX_DAILY_D1_WRITES = "80000"
-MAX_DAILY_WEBHOOK_REQUESTS = "80000"
+# Self-imposed daily ceilings well below Cloudflare Free Plan limits (100k writes/day, 100k req/day, 10k neurons/day)
+MAX_DAILY_D1_WRITES = "30000"
+MAX_DAILY_WEBHOOK_REQUESTS = "10000"
+MAX_DAILY_AI_NEURONS = "8500"
+
+# Phase 2 AI Assistant & V2 Bridge settings
+AI_ENABLED = "false"
+AI_MEDIA_ENABLED = "false"
+AI_BRIDGE_INSTANCE_ID = "whatsapp-baileys-vm"
+AI_ALLOWLIST_SEED_JSON = "[]"
+AI_TEXT_MODEL = "@cf/ibm-granite/granite-4.0-h-micro"
+AI_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
+AI_AUDIO_MODEL = "@cf/openai/whisper-large-v3-turbo"
 
 # Dedicated D1 database for whatsapp-ai (isolated from other account databases)
-# database_id will be populated once `wrangler d1 create whatsapp-ai-db` is run
 [[d1_databases]]
 binding = "DB"
 database_name = "whatsapp-ai-db"
 database_id = "9e5c1282-3c8f-4429-8e31-b4e9c402c8c3"
 migrations_dir = "migrations"
 
-# Step 2 (next phase): Workers AI binding (10,000 free neurons/day)
-# [ai]
-# binding = "AI"
+# Phase 2: Workers AI binding (10,000 free neurons/day)
+[ai]
+binding = "AI"
+
+# Hourly cleanup of expired ai_jobs (>24h) and aged V2 archive rows (>30d)
+[triggers]
+crons = ["17 * * * *"]

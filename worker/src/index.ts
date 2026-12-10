@@ -1,6 +1,29 @@
-import { verifyBearerToken, verifyWebhookSignature } from './auth';
+import {
+  readRawBodyWithByteCap,
+  verifyBearerToken,
+  verifyBridgeV2Signature,
+  verifyWebhookSignature,
+} from './auth';
+import {
+  handleBridgeArchive,
+  handleBridgeConfig,
+  handleJobsPrepare,
+  handleJobsRun,
+  handleJobsStatus,
+  runScheduledCleanup,
+} from './assistant';
 import { checkDailyGuardrails, ingestEvents, utcDayKey } from './ingest';
-import type { Env, NormalizedWebhookEvent, WebhookEnvelope } from './types';
+import {
+  BRIDGE_V2_BODY_CAPS,
+  type BridgeArchiveRequest,
+  type BridgeConfigRequest,
+  type Env,
+  type JobsPrepareRequest,
+  type JobsRunRequest,
+  type JobsStatusRequest,
+  type NormalizedWebhookEvent,
+  type WebhookEnvelope,
+} from './types';
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data, null, 2), {
@@ -26,10 +49,71 @@ function parseEnvelope(raw: unknown): NormalizedWebhookEvent[] | null {
         ev.payload !== null,
     );
   }
-  if (typeof obj.id === 'string' && typeof obj.eventType === 'string' && obj.payload && typeof obj.payload === 'object') {
+  if (
+    typeof obj.id === 'string' &&
+    typeof obj.eventType === 'string' &&
+    obj.payload &&
+    typeof obj.payload === 'object'
+  ) {
     return [obj as NormalizedWebhookEvent];
   }
   return null;
+}
+
+function extractBridgeV2Headers(headers: Headers): {
+  timestamp: string | null;
+  signature: string | null;
+} {
+  const hasWebhookHeaders =
+    headers.has('X-Webhook-Timestamp') || headers.has('X-Webhook-Signature');
+  if (hasWebhookHeaders) {
+    return {
+      timestamp: headers.get('X-Webhook-Timestamp'),
+      signature: headers.get('X-Webhook-Signature'),
+    };
+  }
+  return {
+    timestamp: headers.get('X-Bridge-Timestamp'),
+    signature: headers.get('X-Bridge-Signature'),
+  };
+}
+
+async function parseAndVerifyBridgeV2<T extends Record<string, unknown>>(
+  request: Request,
+  pathname: string,
+  maxBytes: number,
+  secret: string,
+): Promise<{ ok: true; body: T } | { ok: false; response: Response }> {
+  const readRes = await readRawBodyWithByteCap(request, maxBytes);
+  if (!readRes.ok) {
+    return { ok: false, response: json({ ok: false, error: readRes.error }, readRes.status) };
+  }
+
+  const { timestamp, signature } = extractBridgeV2Headers(request.headers);
+  const authResult = await verifyBridgeV2Signature(
+    request.method,
+    pathname,
+    readRes.rawBytes,
+    timestamp,
+    signature,
+    secret,
+  );
+  if (!authResult.ok) {
+    return { ok: false, response: json({ ok: false, error: authResult.reason }, 401) };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readRes.rawBody);
+  } catch {
+    return { ok: false, response: json({ ok: false, error: 'Invalid JSON' }, 400) };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, response: json({ ok: false, error: 'Invalid JSON object' }, 400) };
+  }
+
+  return { ok: true, body: parsed as T };
 }
 
 export default {
@@ -40,17 +124,22 @@ export default {
     if (request.method === 'GET' && pathname === '/health') {
       const dayUtc = utcDayKey();
       const [conn, usage] = await Promise.all([
-        env.DB.prepare('SELECT status, last_reason, self_jid, self_name, updated_at FROM connection_state WHERE id = ?')
+        env.DB.prepare(
+          'SELECT status, last_reason, self_jid, self_name, updated_at FROM connection_state WHERE id = ?',
+        )
           .bind('primary')
           .first(),
-        env.DB.prepare('SELECT webhook_requests, events_ingested, d1_writes_est, ai_neurons_est, updated_at FROM daily_usage WHERE day_utc = ?')
+        env.DB.prepare(
+          'SELECT webhook_requests, events_ingested, d1_writes_est, ai_neurons_est, archive_events, updated_at FROM daily_usage WHERE day_utc = ?',
+        )
           .bind(dayUtc)
           .first(),
       ]);
       return json({
         ok: true,
         service: 'whatsapp-ai-worker',
-        aiEnabled: false, // Step 2: Workers AI reply loop will be enabled in the next phase
+        aiEnabled: env.AI_ENABLED === 'true',
+        mediaEnabled: env.AI_MEDIA_ENABLED === 'true',
         dayUtc,
         connection: conn ?? null,
         dailyUsage: usage ?? {
@@ -58,6 +147,7 @@ export default {
           events_ingested: 0,
           d1_writes_est: 0,
           ai_neurons_est: 0,
+          archive_events: 0,
         },
       });
     }
@@ -115,6 +205,67 @@ export default {
         }),
       );
       return json({ ok: true, ...result });
+    }
+
+    // Phase 2 V2 Bridge endpoints
+    if (request.method === 'POST' && pathname === '/bridge/v2/config') {
+      const verified = await parseAndVerifyBridgeV2<BridgeConfigRequest & Record<string, unknown>>(
+        request,
+        pathname,
+        BRIDGE_V2_BODY_CAPS['/bridge/v2/config'],
+        env.WEBHOOK_SECRET,
+      );
+      if (!verified.ok) return verified.response;
+      const res = await handleBridgeConfig(env, verified.body);
+      return json(res.payload, res.status);
+    }
+
+    if (request.method === 'POST' && pathname === '/bridge/v2/archive') {
+      const verified = await parseAndVerifyBridgeV2<BridgeArchiveRequest & Record<string, unknown>>(
+        request,
+        pathname,
+        BRIDGE_V2_BODY_CAPS['/bridge/v2/archive'],
+        env.WEBHOOK_SECRET,
+      );
+      if (!verified.ok) return verified.response;
+      const res = await handleBridgeArchive(env, verified.body);
+      return json(res.payload, res.status);
+    }
+
+    if (request.method === 'POST' && pathname === '/bridge/v2/jobs/prepare') {
+      const verified = await parseAndVerifyBridgeV2<JobsPrepareRequest & Record<string, unknown>>(
+        request,
+        pathname,
+        BRIDGE_V2_BODY_CAPS['/bridge/v2/jobs/prepare'],
+        env.WEBHOOK_SECRET,
+      );
+      if (!verified.ok) return verified.response;
+      const res = await handleJobsPrepare(env, verified.body);
+      return json(res.payload, res.status);
+    }
+
+    if (request.method === 'POST' && pathname === '/bridge/v2/jobs/run') {
+      const verified = await parseAndVerifyBridgeV2<JobsRunRequest & Record<string, unknown>>(
+        request,
+        pathname,
+        BRIDGE_V2_BODY_CAPS['/bridge/v2/jobs/run'],
+        env.WEBHOOK_SECRET,
+      );
+      if (!verified.ok) return verified.response;
+      const res = await handleJobsRun(env, verified.body);
+      return json(res.payload, res.status);
+    }
+
+    if (request.method === 'POST' && pathname === '/bridge/v2/jobs/status') {
+      const verified = await parseAndVerifyBridgeV2<JobsStatusRequest & Record<string, unknown>>(
+        request,
+        pathname,
+        BRIDGE_V2_BODY_CAPS['/bridge/v2/jobs/status'],
+        env.WEBHOOK_SECRET,
+      );
+      if (!verified.ok) return verified.response;
+      const res = await handleJobsStatus(env, verified.body);
+      return json(res.payload, res.status);
     }
 
     // Authenticated read endpoints to inspect stored chats, messages, calls, and events
@@ -194,5 +345,10 @@ export default {
     }
 
     return json({ ok: false, error: 'Not found' }, 404);
+  },
+
+  async scheduled(controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    const summary = await runScheduledCleanup(env, controller.scheduledTime || Date.now());
+    console.log(JSON.stringify({ route: 'scheduled', ...summary }));
   },
 };
