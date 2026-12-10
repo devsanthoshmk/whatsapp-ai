@@ -1,0 +1,359 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import makeWASocket, {
+  Browsers,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+} from '@whiskeysockets/baileys';
+import { Boom } from '@hapi/boom';
+import pino from 'pino';
+import qrcode from 'qrcode-terminal';
+import {
+  deterministicId,
+  normalizeCalls,
+  normalizeMessagesUpdate,
+  normalizeMessagesUpsert,
+} from './normalize.js';
+import { WebhookDispatcher } from './webhook.js';
+
+const WEBHOOK_URL = process.env.WEBHOOK_URL;
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+const AUTH_DIR = process.env.BAILEYS_AUTH_DIR ?? '/var/lib/whatsapp-baileys/auth';
+const QUEUE_FILE = process.env.WEBHOOK_QUEUE_FILE ?? '/var/lib/whatsapp-baileys/queue.jsonl';
+const QR_FILE = process.env.QR_FILE ?? '/var/lib/whatsapp-baileys/latest-qr.txt';
+const LOG_PRESENCE = process.env.LOG_PRESENCE === 'true';
+
+if (!WEBHOOK_URL || !WEBHOOK_SECRET) {
+  console.error('Missing required env vars: WEBHOOK_URL and WEBHOOK_SECRET');
+  process.exit(1);
+}
+
+const logger = pino({
+  level: process.env.LOG_LEVEL ?? 'info',
+});
+
+const dispatcher = new WebhookDispatcher({
+  webhookUrl: WEBHOOK_URL,
+  webhookSecret: WEBHOOK_SECRET,
+  instanceId: os.hostname(),
+  queueFile: QUEUE_FILE,
+  logger,
+});
+
+await dispatcher.init();
+await fs.mkdir(AUTH_DIR, { recursive: true });
+
+let reconnectDelayMs = 2000;
+let currentSocket = null;
+let shuttingDown = false;
+
+async function startSocket() {
+  if (shuttingDown) return;
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version, isLatest } = await fetchLatestBaileysVersion();
+  logger.info({ version, isLatest }, 'Starting Baileys WhatsApp socket');
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger: logger.child({ module: 'baileys' }, { level: process.env.BAILEYS_LOG_LEVEL ?? 'warn' }),
+    browser: Browsers.ubuntu('WhatsApp-AI-Bridge'),
+    syncFullHistory: false,
+    markOnlineOnConnect: false, // Keep phone push notifications unaffected
+    generateHighQualityLinkPreview: false,
+    // Never fetch/cache media blobs automatically on the VM
+    getMessage: async () => undefined,
+  });
+
+  currentSocket = sock;
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+    const nowMs = Date.now();
+
+    if (qr) {
+      qrcode.generate(qr, { small: true });
+      await fs.writeFile(QR_FILE, `${qr}\n`, 'utf8').catch(() => {});
+      logger.info({ qrFile: QR_FILE }, 'New WhatsApp QR generated; scan in Linked Devices');
+    }
+
+    const reasonCode =
+      lastDisconnect?.error instanceof Boom
+        ? lastDisconnect.error.output?.statusCode
+        : undefined;
+
+    if (connection || qr) {
+      dispatcher.enqueue([
+        {
+          id: deterministicId('connection.update', connection ?? 'qr', reasonCode, nowMs),
+          eventType: 'connection.update',
+          timestampMs: nowMs,
+          chatJid: null,
+          actorJid: sock.user?.id ?? null,
+          messageId: null,
+          fromMe: null,
+          payload: {
+            status: qr ? 'qr' : connection ?? 'unknown',
+            lastReason: reasonCode != null ? String(reasonCode) : lastDisconnect?.error?.message ?? null,
+            selfJid: sock.user?.id ?? null,
+            selfName: sock.user?.name ?? null,
+            hasQr: Boolean(qr),
+          },
+        },
+      ]);
+    }
+
+    if (connection === 'open') {
+      reconnectDelayMs = 2000;
+      await fs.rm(QR_FILE, { force: true }).catch(() => {});
+      logger.info({ selfJid: sock.user?.id, selfName: sock.user?.name }, 'WhatsApp Web connected');
+    }
+
+    if (connection === 'close') {
+      const shouldReconnect = reasonCode !== DisconnectReason.loggedOut;
+      logger.warn({ reasonCode, shouldReconnect }, 'WhatsApp connection closed');
+      if (shouldReconnect && !shuttingDown) {
+        const delay = reconnectDelayMs;
+        reconnectDelayMs = Math.min(reconnectDelayMs * 2, 60000);
+        setTimeout(() => void startSocket(), delay);
+      } else if (!shouldReconnect) {
+        logger.error('Session logged out from WhatsApp; clear AUTH_DIR and re-pair via QR');
+      }
+    }
+  });
+
+  // Incoming & outgoing messages (DMs, groups, quotes, reactions, stubs)
+  sock.ev.on('messages.upsert', (upsert) => {
+    dispatcher.enqueue(normalizeMessagesUpsert(upsert));
+  });
+
+  // Message delivery/read acks, edits
+  sock.ev.on('messages.update', (updates) => {
+    dispatcher.enqueue(normalizeMessagesUpdate(updates));
+  });
+
+  // Message deletions
+  sock.ev.on('messages.delete', (del) => {
+    const nowMs = Date.now();
+    if ('all' in del && del.all) {
+      dispatcher.enqueue([
+        {
+          id: deterministicId('messages.delete', del.jid, 'all', nowMs),
+          eventType: 'messages.delete',
+          timestampMs: nowMs,
+          chatJid: del.jid,
+          payload: { all: true, chatJid: del.jid },
+        },
+      ]);
+    } else if ('keys' in del && Array.isArray(del.keys)) {
+      dispatcher.enqueue(
+        del.keys.map((k) => ({
+          id: deterministicId('messages.delete', k.remoteJid, k.id, nowMs),
+          eventType: 'messages.delete',
+          timestampMs: nowMs,
+          chatJid: k.remoteJid ?? null,
+          messageId: k.id ?? null,
+          fromMe: k.fromMe ?? null,
+          payload: { chatJid: k.remoteJid ?? null, messageId: k.id ?? null, fromMe: k.fromMe ?? null },
+        })),
+      );
+    }
+  });
+
+  // Per-participant group message receipts
+  sock.ev.on('message-receipt.update', (receipts) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue(
+      receipts.map((r) => ({
+        id: deterministicId('message-receipt.update', r.key?.remoteJid, r.key?.id, r.receipt?.userJid, nowMs),
+        eventType: 'message-receipt.update',
+        timestampMs: nowMs,
+        chatJid: r.key?.remoteJid ?? null,
+        actorJid: r.receipt?.userJid ?? null,
+        messageId: r.key?.id ?? null,
+        fromMe: r.key?.fromMe ?? null,
+        payload: {
+          chatJid: r.key?.remoteJid ?? null,
+          messageId: r.key?.id ?? null,
+          receipt: r.receipt,
+          status: r.receipt?.readTimestamp
+            ? 'read'
+            : r.receipt?.playedTimestamp
+              ? 'played'
+              : r.receipt?.receiptTimestamp
+                ? 'delivery_ack'
+                : null,
+        },
+      })),
+    );
+  });
+
+  // Reactions
+  sock.ev.on('messages.reaction', (reactions) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue(
+      reactions.map((r) => ({
+        id: deterministicId('messages.reaction', r.key?.remoteJid, r.key?.id, r.reaction?.key?.id, nowMs),
+        eventType: 'messages.reaction',
+        timestampMs: nowMs,
+        chatJid: r.key?.remoteJid ?? null,
+        actorJid: r.reaction?.key?.participant ?? r.reaction?.key?.remoteJid ?? null,
+        messageId: r.key?.id ?? null,
+        fromMe: r.reaction?.key?.fromMe ?? null,
+        payload: r,
+      })),
+    );
+  });
+
+  // Incoming / missed / rejected / accepted voice & video calls
+  sock.ev.on('call', (calls) => {
+    dispatcher.enqueue(normalizeCalls(calls));
+  });
+
+  // Group events
+  sock.ev.on('groups.upsert', (groups) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue(
+      groups.map((g) => ({
+        id: deterministicId('groups.upsert', g.id, g.subject, nowMs),
+        eventType: 'groups.upsert',
+        timestampMs: nowMs,
+        chatJid: g.id,
+        payload: { groupJid: g.id, action: 'upsert', subject: g.subject ?? null, group: g },
+      })),
+    );
+  });
+
+  sock.ev.on('groups.update', (updates) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue(
+      updates.map((g) => ({
+        id: deterministicId('groups.update', g.id, g.subject, nowMs),
+        eventType: 'groups.update',
+        timestampMs: nowMs,
+        chatJid: g.id ?? null,
+        payload: { groupJid: g.id ?? null, action: 'update', subject: g.subject ?? null, update: g },
+      })),
+    );
+  });
+
+  sock.ev.on('group-participants.update', (ev) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue([
+      {
+        id: deterministicId('group-participants.update', ev.id, ev.action, ev.participants?.join(','), nowMs),
+        eventType: 'group-participants.update',
+        timestampMs: nowMs,
+        chatJid: ev.id,
+        actorJid: ev.author ?? null,
+        payload: {
+          groupJid: ev.id,
+          action: `participant_${ev.action}`,
+          actorJid: ev.author ?? null,
+          participants: ev.participants ?? [],
+        },
+      },
+    ]);
+  });
+
+  // Chats & contacts metadata sync
+  sock.ev.on('chats.upsert', (chats) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue(
+      chats.map((c) => ({
+        id: deterministicId('chats.upsert', c.id, c.name, nowMs),
+        eventType: 'chats.upsert',
+        timestampMs: nowMs,
+        chatJid: c.id,
+        payload: { chatJid: c.id, name: c.name ?? null, unreadCount: c.unreadCount ?? null },
+      })),
+    );
+  });
+
+  sock.ev.on('chats.update', (chats) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue(
+      chats.map((c) => ({
+        id: deterministicId('chats.update', c.id, c.name, nowMs),
+        eventType: 'chats.update',
+        timestampMs: nowMs,
+        chatJid: c.id ?? null,
+        payload: { chatJid: c.id ?? null, name: c.name ?? null, unreadCount: c.unreadCount ?? null },
+      })),
+    );
+  });
+
+  sock.ev.on('contacts.upsert', (contacts) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue(
+      contacts.map((c) => ({
+        id: deterministicId('contacts.upsert', c.id, c.notify, c.verifiedName, nowMs),
+        eventType: 'contacts.upsert',
+        timestampMs: nowMs,
+        actorJid: c.id,
+        payload: {
+          jid: c.id,
+          lid: c.lid ?? null,
+          phone: c.phoneNumber ?? null,
+          pushName: c.notify ?? c.name ?? null,
+          verifiedName: c.verifiedName ?? null,
+        },
+      })),
+    );
+  });
+
+  sock.ev.on('contacts.update', (contacts) => {
+    const nowMs = Date.now();
+    dispatcher.enqueue(
+      contacts.map((c) => ({
+        id: deterministicId('contacts.update', c.id, c.notify, c.verifiedName, nowMs),
+        eventType: 'contacts.update',
+        timestampMs: nowMs,
+        actorJid: c.id ?? null,
+        payload: {
+          jid: c.id ?? null,
+          lid: c.lid ?? null,
+          phone: c.phoneNumber ?? null,
+          pushName: c.notify ?? c.name ?? null,
+          verifiedName: c.verifiedName ?? null,
+        },
+      })),
+    );
+  });
+
+  if (LOG_PRESENCE) {
+    sock.ev.on('presence.update', (presence) => {
+      const nowMs = Date.now();
+      dispatcher.enqueue([
+        {
+          id: deterministicId('presence.update', presence.id, nowMs),
+          eventType: 'presence.update',
+          timestampMs: nowMs,
+          chatJid: presence.id,
+          payload: presence,
+        },
+      ]);
+    });
+  }
+}
+
+async function shutdown(signal) {
+  shuttingDown = true;
+  logger.info({ signal }, 'Shutting down Baileys bridge');
+  await dispatcher.flush();
+  try {
+    currentSocket?.end(undefined);
+  } catch {
+    // ignore
+  }
+  process.exit(0);
+}
+
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+
+await startSocket();

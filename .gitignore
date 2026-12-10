@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.env
+.env.*
+*.local
+auth_info_baileys/
+latest-qr.txt
+queue.jsonl
+.playwright-cli/
+dist/

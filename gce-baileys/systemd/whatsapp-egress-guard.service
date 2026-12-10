@@ -1,0 +1,6 @@
+[Unit]
+Description=Check monthly network egress and enforce 800 MiB ₹0 guardrail
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/egress-guard.sh
