@@ -482,12 +482,22 @@ async function streamMediaToFile({
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();
+    let writeStream = null;
+    let stream = null;
+    const onAbort = () => {
+      const reason =
+        controller.signal.reason instanceof Error
+          ? controller.signal.reason
+          : new MediaError('DOWNLOAD_TIMEOUT', `Media download timed out after ${timeoutMs}ms`);
+      stream?.destroy?.(reason);
+      writeStream?.destroy?.();
+    };
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+
     const timer = setTimeout(() => {
       controller.abort(new MediaError('DOWNLOAD_TIMEOUT', `Media download timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    let writeStream = null;
-    let stream = null;
     try {
       stream = await downloader(
         currentMsg,
@@ -498,11 +508,19 @@ async function streamMediaToFile({
           logger,
         },
       );
+      if (controller.signal.aborted) {
+        throw controller.signal.reason ?? new MediaError('DOWNLOAD_TIMEOUT', 'Media download timed out');
+      }
 
       writeStream = fsSync.createWriteStream(destPath, { mode: 0o600 });
+      let writeErr = null;
+      writeStream.on('error', (err) => {
+        writeErr = err;
+      });
       let totalBytes = 0;
 
       for await (const chunk of stream) {
+        if (writeErr) throw writeErr;
         if (controller.signal.aborted) {
           throw controller.signal.reason ?? new MediaError('DOWNLOAD_TIMEOUT', 'Media download aborted');
         }
@@ -519,6 +537,7 @@ async function streamMediaToFile({
         }
       }
 
+      if (writeErr) throw writeErr;
       await new Promise((resolve, reject) => {
         writeStream.once('error', reject);
         writeStream.end(resolve);
@@ -550,6 +569,7 @@ async function streamMediaToFile({
       });
     } finally {
       clearTimeout(timer);
+      controller.signal.removeEventListener('abort', onAbort);
     }
   }
 
