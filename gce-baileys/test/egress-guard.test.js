@@ -69,7 +69,7 @@ if (args[0] === '-j' && args[1] === 'list' && args[2] === 'chain') {
   process.exit(0);
 }
 
-if (args[0] === '-j' && (args[1] === 'list' || args[1] === 'reset') && args[2] === 'quotas') {
+if (args[0] === '-j' && args[1] === 'list' && args[2] === 'table') {
   if (!state.loaded) process.exit(1);
   const table = args[4];
   const payload = {
@@ -79,15 +79,6 @@ if (args[0] === '-j' && (args[1] === 'list' || args[1] === 'reset') && args[2] =
       { quota: { family: 'inet', table, name: 'ssh_quota', bytes: state.sshQuota, used: state.sshUsed, inv: false } },
     ],
   };
-  if (args[1] === 'reset') {
-    if (process.env.MOCK_NFT_RESET_BUMP) {
-      const bump = Number(process.env.MOCK_NFT_RESET_BUMP);
-      payload.nftables[1].quota.used += bump;
-    }
-    state.appUsed = 0;
-    state.sshUsed = 0;
-    fs.writeFileSync(stateFile, JSON.stringify(state));
-  }
   console.log(JSON.stringify(payload));
   process.exit(0);
 }
@@ -592,7 +583,7 @@ nft -f - <<'FREEZE'
 insert rule inet whatsapp_egress app_egress position 0 drop
 insert rule inet whatsapp_egress ssh_egress position 0 drop
 FREEZE
-nft -j list quotas inet whatsapp_egress`,
+nft -j list table inet whatsapp_egress`,
       ],
       { input: rulesetCall, encoding: 'utf8' }
     );

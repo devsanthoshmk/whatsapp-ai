@@ -21,6 +21,7 @@ AI_MEDIA_ENABLED="${AI_MEDIA_ENABLED:-false}"
 AI_BRIDGE_INSTANCE_ID="${AI_BRIDGE_INSTANCE_ID:-${VM_NAME}}"
 AI_ALLOWLIST_SEED_JSON="${AI_ALLOWLIST_SEED_JSON:-[]}"
 AI_STATE_DB="${AI_STATE_DB:-/var/lib/whatsapp-baileys/assistant.sqlite}"
+WHATSAPP_BOOTSTRAP_HISTORY="${WHATSAPP_BOOTSTRAP_HISTORY:-false}"
 
 validate_single_line() {
   local name="$1"
@@ -66,6 +67,7 @@ rm -rf "${TMP_BUNDLE}/gce-baileys/node_modules"
   format_systemd_env_line "AI_BRIDGE_INSTANCE_ID" "$AI_BRIDGE_INSTANCE_ID"
   format_systemd_env_line "AI_ALLOWLIST_SEED_JSON" "$AI_ALLOWLIST_SEED_JSON"
   format_systemd_env_line "AI_STATE_DB" "$AI_STATE_DB"
+  format_systemd_env_line "WHATSAPP_BOOTSTRAP_HISTORY" "$WHATSAPP_BOOTSTRAP_HISTORY"
 } > "${TMP_BUNDLE}/env"
 
 if [ ! -f "$HOME/.ssh/google_compute_engine" ]; then
@@ -131,9 +133,9 @@ sudo chmod 750 /etc/whatsapp-baileys
 sudo chown root:whatsapp /etc/whatsapp-baileys /etc/whatsapp-baileys/env
 sudo chmod 640 /etc/whatsapp-baileys/env
 
-# Install npm dependencies (registry.npmjs.org supports IPv6)
+# Install npm dependencies (registry.npmjs.org supports IPv6; force prebuilt sharp binary to avoid C++ builds on 1 GB RAM)
 cd /opt/whatsapp-baileys
-sudo -u whatsapp npm install --omit=dev --no-audit --no-fund
+sudo -u whatsapp SHARP_IGNORE_GLOBAL_LIBVIPS=1 npm install --omit=dev --no-audit --no-fund
 
 # Install egress guardrail & systemd units
 sudo cp /opt/whatsapp-baileys/scripts/egress-guard.sh /usr/local/bin/egress-guard.sh

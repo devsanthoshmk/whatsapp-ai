@@ -1,3 +1,4 @@
+import { proto } from '@whiskeysockets/baileys';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -9,6 +10,8 @@ import {
   AssistantBridge,
   AssistantStateStore,
   RingBufferStore,
+  formatWhatsAppReply,
+  resolveOutgoingMentions,
 } from '../src/assistant.js';
 import { deterministicId } from '../src/normalize.js';
 import { postSignedV2Json, signWebhookV2 } from '../src/webhook.js';
@@ -290,25 +293,35 @@ test('AssistantBridge policy enforces owner !ai, DM allowlist/denylist, PN/LID a
   );
   assert.equal(sentMessages.length, 0);
 
-  // 6. Incoming DM via verified LID mapping (`555000111@lid` -> `919111111111@s.whatsapp.net`) -> triggers!
+  // 6. Ordinary inbound message in allowlisted DM WITHOUT explicit trigger or bot quote -> archived/ring-buffered only, does NOT trigger!
   await Promise.all(
     await bridge.handleMessagesUpsert({
       type: 'notify',
-      messages: [{ key: { remoteJid: '555000111@lid', id: 'LID_DM_1', fromMe: false }, pushName: 'Alice', messageTimestamp: tsSec, message: { conversation: 'hello from lid' } }],
+      messages: [{ key: { remoteJid: '555000111@lid', id: 'LID_DM_PLAIN', fromMe: false }, pushName: 'Alice', messageTimestamp: tsSec, message: { conversation: 'hello from lid without prefix' } }],
+    }),
+  );
+  assert.equal(sentMessages.length, 0);
+
+  // 6b. Incoming DM via verified LID mapping (`555000111@lid` -> `919111111111@s.whatsapp.net`) with !ai -> triggers!
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [{ key: { remoteJid: '555000111@lid', id: 'LID_DM_1', fromMe: false }, pushName: 'Alice', messageTimestamp: tsSec, message: { conversation: '!ai hello from lid' } }],
     }),
   );
   assert.equal(sentMessages.length, 1);
-  // Reply sent to original wire JID, while prepare canonicalized to PN
+  // Reply sent to original wire JID, while prepare canonicalized to PN and addressedToBot=false (prefix checked by Worker)
   assert.equal(sentMessages[0].jid, '555000111@lid');
   const lidPrep = calls.find((c) => c.pathname === '/bridge/v2/jobs/prepare' && c.body.messageId === 'LID_DM_1');
   assert.equal(lidPrep.body.chatJid, '919111111111@s.whatsapp.net');
+  assert.equal(lidPrep.body.addressedToBot, false);
   assert.ok(lidPrep.body.chatAliases.includes('555000111@lid'));
 
-  // 7. Incoming DM via remoteJidAlt -> triggers!
+  // 7. Incoming DM via remoteJidAlt with @ai -> triggers!
   await Promise.all(
     await bridge.handleMessagesUpsert({
       type: 'notify',
-      messages: [{ key: { remoteJid: '777@lid', remoteJidAlt: '919111111111@s.whatsapp.net', id: 'ALT_DM_1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: 'hi alt' } }],
+      messages: [{ key: { remoteJid: '777@lid', remoteJidAlt: '919111111111@s.whatsapp.net', id: 'ALT_DM_1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '@ai hi alt' } }],
     }),
   );
   assert.equal(sentMessages.length, 2);
@@ -347,8 +360,9 @@ test('AssistantBridge policy enforces owner !ai, DM allowlist/denylist, PN/LID a
   );
   assert.equal(sentMessages.length, 5);
   const sumPrep = calls.find((c) => c.pathname === '/bridge/v2/jobs/prepare' && c.body.messageId === 'OWN_SUM');
-  assert.equal(sumPrep.body.context.messages.length, 1);
-  assert.equal(sumPrep.body.context.messages[0].text, 'remember pizza at 8pm');
+  const summaryContext = JSON.parse(sumPrep.body.quotedContext.textContent);
+  assert.ok(summaryContext.some((message) => message.text === 'remember pizza at 8pm'));
+  assert.ok(!summaryContext.some((message) => message.messageId === 'OWN_SUM'));
 
   // 10. Advance clock > 15 min so config becomes stale:
   //     Non-owner triggers & archive uploads MUST suspend, while owner !ai STILL works!
@@ -536,10 +550,10 @@ test('AssistantBridge persists outboundId before sendMessage, prevents self-trig
       await bridge.handleMessagesUpsert({
         type: 'notify',
         messages: [
-          { key: { remoteJid: '919111@s.whatsapp.net', id: 'C1_M1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: 'first' } },
-          { key: { remoteJid: '919111@s.whatsapp.net', id: 'C1_M2', fromMe: false }, messageTimestamp: tsSec, message: { conversation: 'second same chat' } },
-          { key: { remoteJid: '919222@s.whatsapp.net', id: 'C2_M1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: 'chat 2' } },
-          { key: { remoteJid: '919333@s.whatsapp.net', id: 'C3_M1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: 'chat 3' } },
+          { key: { remoteJid: '919111@s.whatsapp.net', id: 'C1_M1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '!ai first' } },
+          { key: { remoteJid: '919111@s.whatsapp.net', id: 'C1_M2', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '!ai second same chat' } },
+          { key: { remoteJid: '919222@s.whatsapp.net', id: 'C2_M1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '@ai chat 2' } },
+          { key: { remoteJid: '919333@s.whatsapp.net', id: 'C3_M1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '/@ai chat 3' } },
         ],
       }),
     );
@@ -673,12 +687,12 @@ test('AssistantBridge enforces max 1 concurrent media job globally and handles M
         {
           key: { remoteJid: '919111@s.whatsapp.net', id: 'IMG_OK', fromMe: false },
           messageTimestamp: tsSec,
-          message: { imageMessage: { caption: 'check this', mimetype: 'image/jpeg', url: 'https://mmg.whatsapp.net/1' } },
+          message: { imageMessage: { caption: '!ai check this', mimetype: 'image/jpeg', url: 'https://mmg.whatsapp.net/1' } },
         },
         {
           key: { remoteJid: '919222@s.whatsapp.net', id: 'IMG_FAIL', fromMe: false },
           messageTimestamp: tsSec,
-          message: { documentMessage: { caption: 'read pdf', fileName: 'secret.pdf', mimetype: 'application/pdf', url: 'https://mmg.whatsapp.net/2' } },
+          message: { documentMessage: { caption: '!ai read pdf', fileName: 'secret.pdf', mimetype: 'application/pdf', url: 'https://mmg.whatsapp.net/2' } },
         },
       ],
     }),
@@ -686,7 +700,7 @@ test('AssistantBridge enforces max 1 concurrent media job globally and handles M
 
   assert.equal(maxActiveMedia, 1);
   assert.equal(sentMessages.length, 2);
-  assert.ok(sentMessages.some((m) => m.content.text === 'Media result: image'));
+  assert.ok(sentMessages.some((m) => m.content.text === '`WhatsApp AI`\n────────\nMedia result: image'));
   assert.ok(sentMessages.some((m) => m.content.text.includes('PDF is encrypted or password-protected')));
   assert.ok(reactions.some((r) => r.text === '❌'));
   assert.ok(reactions.some((r) => r.text === '✅'));
@@ -799,7 +813,7 @@ test('AssistantBridge handles Worker V2 contract (allowlistSeed/overrides, decis
     assert.equal(capturedPrepare.attachment.kind, 'document');
     assert.equal(capturedRun.media.kind, 'document');
     assert.equal(capturedRun.media.textContent, 'PDF text');
-    assert.equal(sentMessages[0].content.text, 'Worker V2 reply (document)');
+    assert.equal(sentMessages[0].content.text, '`WhatsApp AI`\n────────\nWorker V2 reply (document)');
 
     // 2. 600 MiB egress guard marker blocks subsequent media downloads cleanly
     await fs.writeFile(path.join(tmpDir, 'media-blocked-2026-12'), '');
@@ -910,7 +924,7 @@ test('RingBufferStore prunes out-of-order expired messages and transient sendMes
       await bridge.handleMessagesUpsert({
         type: 'notify',
         messages: [
-          { key: { remoteJid: '919111@s.whatsapp.net', id: 'SEND_FAIL_1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: 'hello' } },
+          { key: { remoteJid: '919111@s.whatsapp.net', id: 'SEND_FAIL_1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '!ai hello' } },
         ],
       }),
     );
@@ -918,17 +932,576 @@ test('RingBufferStore prunes out-of-order expired messages and transient sendMes
     const jobId = deterministicId('vm-send-fail', '919111@s.whatsapp.net', 'SEND_FAIL_1');
     assert.equal(sentMessages.length, 0);
     assert.equal(bridge.store.getJob(jobId)?.state, 'sending');
-    assert.equal(bridge.store.getJob(jobId)?.reply_text, 'Persisted through send failure');
+    assert.equal(bridge.store.getJob(jobId)?.reply_text, '`WhatsApp AI`\n────────\nPersisted through send failure');
 
     // Simulate reconnect/restart recovery
     now += 1000;
     await bridge.recoverUnfinishedJobs();
     assert.equal(sentMessages.length, 1);
-    assert.equal(sentMessages[0].content.text, 'Persisted through send failure');
+    assert.equal(sentMessages[0].content.text, '`WhatsApp AI`\n────────\nPersisted through send failure');
     assert.equal(bridge.store.getJob(jobId)?.state, 'sent');
 
     await bridge.shutdown();
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('formatWhatsAppReply converts Markdown cleanly while preserving code, underscores, and math', () => {
+  const input = [
+    '### **Trip Summary**',
+    '* **Flight**: *AI-202* ~~Saturday~~ Sunday',
+    '- Check [itinerary](https://example.com/trip_details) and `**raw_code**`',
+    'Math: 2 * 3 = 6 and var_name_ok',
+    '```js',
+    'const bold = "**keep**";',
+    '```',
+  ].join('\n');
+
+  const expected = [
+    '*Trip Summary*',
+    '- *Flight*: _AI-202_ ~Saturday~ Sunday',
+    '- Check itinerary (https://example.com/trip_details) and `**raw_code**`',
+    'Math: 2 * 3 = 6 and var_name_ok',
+    '```js',
+    'const bold = "**keep**";',
+    '```',
+  ].join('\n');
+
+  assert.equal(formatWhatsAppReply(input), expected);
+});
+
+test('AssistantBridge supports !ai, @ai, @ai-s, /@ai prefixes, no default external grants, bounded quotes, and bot reply triggers', async () => {
+  const now = 1_700_000_000_000;
+  const tsSec = Math.floor(now / 1000);
+  const { fetchFn, calls } = makeFakeFetch({
+    '/bridge/v2/config': () => ({
+      ok: true,
+      revision: 1,
+      settings: {
+        aiEnabled: true,
+        allowlistSeed: [],
+        overrides: [],
+      },
+    }),
+    '/bridge/v2/jobs/prepare': (body) => ({
+      ok: true,
+      decision: 'prepared',
+      runToken: `tok_${body.jobId}`,
+    }),
+    '/bridge/v2/jobs/run': (body) => ({
+      ok: true,
+      decision: 'ready',
+      replyText: `Ack ${body.jobId}`,
+    }),
+  });
+
+  const { sock, sentMessages } = makeFakeSock();
+  const bridge = new AssistantBridge({
+    webhookUrl: 'https://bot.example.workers.dev/webhook/whatsapp',
+    webhookSecret: 'sec',
+    instanceId: 'vm-prefix',
+    dbPath: ':memory:',
+    logger: silentLogger,
+    fetchFn,
+    nowFn: () => now,
+    typingDelayMs: 0,
+  });
+  await bridge.init();
+  bridge.attachSocket(sock);
+  await bridge.onConnected();
+
+  // 1. With empty Worker config (no default external grants), external !ai, @ai, @ai-s, /@ai, and bot quotes are ALL blocked!
+  bridge.store.recordBotMessage('BOT_PREV_1', '919111111111@s.whatsapp.net', now);
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        { key: { remoteJid: '919111111111@s.whatsapp.net', id: 'EXT_1', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '!ai hi' } },
+        { key: { remoteJid: '919111111111@s.whatsapp.net', id: 'EXT_2', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '@ai hi' } },
+        { key: { remoteJid: '919111111111@s.whatsapp.net', id: 'EXT_3', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '@ai-s hi' } },
+        { key: { remoteJid: '919111111111@s.whatsapp.net', id: 'EXT_4', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '/@ai hi' } },
+        {
+          key: { remoteJid: '919111111111@s.whatsapp.net', id: 'EXT_5', fromMe: false },
+          messageTimestamp: tsSec,
+          message: { extendedTextMessage: { text: 'follow up', contextInfo: { stanzaId: 'BOT_PREV_1', quotedMessage: { conversation: 'earlier bot reply' } } } },
+        },
+      ],
+    }),
+  );
+  assert.equal(sentMessages.length, 0);
+
+  // 2. Owner (fromMe) triggers on !ai, @ai, @ai-s, /@ai preserving original prefix and addressedToBot=false
+  const ownerChat = '919888888888@s.whatsapp.net';
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        { key: { remoteJid: ownerChat, id: 'PRE_1', fromMe: true }, messageTimestamp: tsSec, message: { conversation: '!ai hello' } },
+        { key: { remoteJid: ownerChat, id: 'PRE_2', fromMe: true }, messageTimestamp: tsSec, message: { conversation: '@ai roast this' } },
+        { key: { remoteJid: ownerChat, id: 'PRE_3', fromMe: true }, messageTimestamp: tsSec, message: { conversation: '@ai-s explain sql' } },
+        { key: { remoteJid: ownerChat, id: 'PRE_4', fromMe: true }, messageTimestamp: tsSec, message: { conversation: '/@ai help' } },
+      ],
+    }),
+  );
+  assert.equal(sentMessages.length, 4);
+  const preCalls = calls.filter((c) => c.pathname === '/bridge/v2/jobs/prepare');
+  assert.deepEqual(
+    preCalls.map((c) => ({ id: c.body.messageId, prompt: c.body.prompt, addressed: c.body.addressedToBot })),
+    [
+      { id: 'PRE_1', prompt: '!ai hello', addressed: false },
+      { id: 'PRE_2', prompt: '@ai roast this', addressed: false },
+      { id: 'PRE_3', prompt: '@ai-s explain sql', addressed: false },
+      { id: 'PRE_4', prompt: '/@ai help', addressed: false },
+    ],
+  );
+
+  // 3. Owner reply directly quoting a previously sent bot message triggers WITHOUT prefix, sets addressedToBot=true,
+  //    preserves ring_buffer in quotedContext, AND provides bounded quotedMessage!
+  const sentBotId = sentMessages[3].options.messageId;
+  const longQuoted = 'Q'.repeat(4000);
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: ownerChat, id: 'OWN_BOT_QUOTE', fromMe: true },
+          messageTimestamp: tsSec,
+          message: {
+            extendedTextMessage: {
+              text: 'tell me more',
+              contextInfo: { stanzaId: sentBotId, quotedMessage: { conversation: longQuoted } },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(sentMessages.length, 5);
+  const botQuotePrep = calls.find((c) => c.pathname === '/bridge/v2/jobs/prepare' && c.body.messageId === 'OWN_BOT_QUOTE');
+  assert.equal(botQuotePrep.body.addressedToBot, true);
+  assert.equal(botQuotePrep.body.quotedContext.senderName, 'ring_buffer');
+  const packedContext = JSON.parse(botQuotePrep.body.quotedContext.textContent);
+  const ringArr = JSON.parse(packedContext.recentMessages);
+  assert.ok(ringArr.some((m) => m.messageId === sentBotId));
+  assert.equal(packedContext.quotedMessage.messageId, sentBotId);
+  assert.equal(packedContext.quotedMessage.senderName, 'Assistant');
+  assert.ok(Buffer.byteLength(packedContext.quotedMessage.textContent, 'utf8') <= ASSISTANT_LIMITS.QUOTED_MAX_TEXT_BYTES);
+  assert.equal(botQuotePrep.body.quotedMessage.messageId, sentBotId);
+  assert.equal(botQuotePrep.body.quotedMessage.isBotMessage, true);
+  assert.equal(botQuotePrep.body.quotedMessage.senderName, 'Assistant');
+  assert.ok(Buffer.byteLength(botQuotePrep.body.quotedMessage.textContent, 'utf8') <= ASSISTANT_LIMITS.QUOTED_MAX_TEXT_BYTES);
+
+  // 4. Now allowlist an external DM via Worker config sync -> ordinary message ignored, @ai & bot quote trigger with bounded quotedContext
+  bridge.applyWorkerOverrideUpdate({
+    configRevision: 2,
+    chatOverride: { chatJid: '919111111111@s.whatsapp.net', allowState: 'allow', mode: 'auto', archiveSinceMs: 0 },
+  });
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        { key: { remoteJid: '919111111111@s.whatsapp.net', id: 'EXT_ORD', fromMe: false }, messageTimestamp: tsSec, message: { conversation: 'just chatting' } },
+        {
+          key: { remoteJid: '919111111111@s.whatsapp.net', id: 'EXT_BOT_QUOTE', fromMe: false },
+          messageTimestamp: tsSec,
+          message: {
+            extendedTextMessage: {
+              text: 'why?',
+              contextInfo: { stanzaId: 'BOT_PREV_1', quotedMessage: { conversation: 'Previous bot answer' } },
+            },
+          },
+        },
+        // Cross-chat quote must not leak quoted text
+        {
+          key: { remoteJid: '919111111111@s.whatsapp.net', id: 'EXT_CROSS_QUOTE', fromMe: false },
+          messageTimestamp: tsSec,
+          message: {
+            extendedTextMessage: {
+              text: '@ai summarize this',
+              contextInfo: {
+                stanzaId: 'OTHER_CHAT_MSG',
+                remoteJid: '999999@g.us',
+                quotedMessage: { conversation: 'Secret from other chat' },
+              },
+            },
+          },
+        },
+      ],
+    }),
+  );
+  assert.equal(sentMessages.length, 7);
+  const extBotPrep = calls.find((c) => c.pathname === '/bridge/v2/jobs/prepare' && c.body.messageId === 'EXT_BOT_QUOTE');
+  assert.equal(extBotPrep.body.addressedToBot, true);
+  assert.equal(extBotPrep.body.quotedContext.textContent, 'Previous bot answer');
+  assert.equal(extBotPrep.body.quotedContext.senderName, 'Assistant');
+
+  const extCrossPrep = calls.find((c) => c.pathname === '/bridge/v2/jobs/prepare' && c.body.messageId === 'EXT_CROSS_QUOTE');
+  assert.equal(extCrossPrep.body.addressedToBot, false);
+  assert.equal(extCrossPrep.body.quotedContext, null);
+  assert.equal(extCrossPrep.body.quotedMessage, null);
+
+  await bridge.shutdown();
+});
+
+test('AssistantBridge resolves native WhatsApp group mentions, rejects non-members/ambiguous names/model JIDs, and places verified mentions', async () => {
+  const now = 1_700_000_000_000;
+  const tsSec = Math.floor(now / 1000);
+  const groupJid = '120363000555@g.us';
+
+  const { fetchFn, calls } = makeFakeFetch({
+    '/bridge/v2/config': () => ({
+      ok: true,
+      revision: 1,
+      settings: {
+        aiEnabled: true,
+        allowedGroups: [groupJid],
+      },
+    }),
+    '/bridge/v2/jobs/prepare': (body) => ({
+      ok: true,
+      decision: 'prepared',
+      runToken: `tok_${body.jobId}`,
+    }),
+    '/bridge/v2/jobs/run': (body) => {
+      if (body.jobId === deterministicId('vm-mentions', groupJid, 'GRP_MENTION_1')) {
+        return {
+          ok: true,
+          decision: 'ready',
+          // Model names Alice (verified), Sam (ambiguous!), and hallucinates a raw JID + FakePerson
+          replyText: 'Hey **@Alice**, ask @Sam and @FakePerson and @919999999999@s.whatsapp.net',
+        };
+      }
+      return {
+        ok: true,
+        decision: 'ready',
+        replyText: 'Roger @Alice!',
+      };
+    },
+  });
+
+  const { sock, sentMessages } = makeFakeSock({ selfId: '919000000000:1@s.whatsapp.net' });
+  sock.user.lid = '999000@lid';
+  sock.groupMetadata = async (jid) => {
+    assert.equal(jid, groupJid);
+    return {
+      id: groupJid,
+      subject: 'Weekend Trip',
+      participants: [
+        { id: '555000111@lid', phoneNumber: '919111111111@s.whatsapp.net', notify: 'Alice' },
+        { id: '919222222222@s.whatsapp.net', notify: 'Bob' },
+        { id: '919333333331@s.whatsapp.net', notify: 'Sam' },
+        { id: '919333333332@s.whatsapp.net', notify: 'Sam' },
+        { id: '999000@lid', phoneNumber: '919000000000@s.whatsapp.net', notify: 'Owner' },
+      ],
+    };
+  };
+
+  const bridge = new AssistantBridge({
+    webhookUrl: 'https://bot.example.workers.dev/webhook/whatsapp',
+    webhookSecret: 'sec',
+    instanceId: 'vm-mentions',
+    dbPath: ':memory:',
+    logger: silentLogger,
+    fetchFn,
+    nowFn: () => now,
+    typingDelayMs: 0,
+  });
+  await bridge.init();
+  bridge.attachSocket(sock);
+  await bridge.onConnected();
+
+  // 1. Incoming group !ai mentioning Alice (555000111@lid) + an outsider JID not in groupMetadata
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupJid, id: 'GRP_MENTION_1', fromMe: false, participant: '919222222222@s.whatsapp.net' },
+          messageTimestamp: tsSec,
+          message: {
+            extendedTextMessage: {
+              text: '!ai wish @555000111 and @888777666 happy birthday',
+              contextInfo: {
+                mentionedJid: ['555000111@lid', '888777666@s.whatsapp.net'],
+              },
+            },
+          },
+        },
+      ],
+    }),
+  );
+
+  const prep1 = calls.find((c) => c.pathname === '/bridge/v2/jobs/prepare' && c.body.messageId === 'GRP_MENTION_1');
+  assert.equal(prep1.body.chatName, 'Weekend Trip');
+  assert.equal(prep1.body.senderName, 'Bob'); // Resolved from groupMetadata when pushName absent
+  assert.deepEqual(prep1.body.mentionedNames, ['Alice']); // Outsider 888777666 dropped!
+  assert.equal(prep1.body.prompt, '!ai wish @Alice and @888777666 happy birthday');
+  assert.equal(prep1.body.addressedToBot, false);
+
+  assert.equal(sentMessages.length, 1);
+  // WhatsApp formatted + verified mention placed ONLY for @Alice -> @555000111, ambiguous @Sam and fake JID NOT guessed
+  assert.equal(
+    sentMessages[0].content.text,
+    '`WhatsApp AI`\n────────\nHey *@555000111*, ask @Sam and @FakePerson and @919999999999@s.whatsapp.net',
+  );
+  assert.deepEqual(sentMessages[0].content.mentions, ['555000111@lid']);
+
+  // 2. Direct bot mention (@999000) in allowed group WITHOUT prefix -> triggers and sets addressedToBot=true!
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: groupJid, id: 'GRP_BOT_MENTION', fromMe: false, participant: '919222222222@s.whatsapp.net' },
+          pushName: 'Bob',
+          messageTimestamp: tsSec,
+          message: {
+            extendedTextMessage: {
+              text: '@999000 tell @555000111 hi',
+              contextInfo: {
+                mentionedJid: ['999000@lid', '555000111@lid'],
+              },
+            },
+          },
+        },
+      ],
+    }),
+  );
+
+  const prep2 = calls.find((c) => c.pathname === '/bridge/v2/jobs/prepare' && c.body.messageId === 'GRP_BOT_MENTION');
+  assert.equal(prep2.body.addressedToBot, true);
+  assert.deepEqual(prep2.body.mentionedNames, ['Owner', 'Alice']);
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[1].content.text, '`WhatsApp AI`\n────────\nRoger @555000111!');
+  assert.deepEqual(sentMessages[1].content.mentions, ['555000111@lid']);
+
+  await bridge.shutdown();
+});
+
+test('AssistantBridge sends single editable progress message, edits with formatting/mentions, and falls back on edit failure', async () => {
+  const now = 1_700_000_000_000;
+  const tsSec = Math.floor(now / 1000);
+  let mode = 'edit_ok';
+
+  const { fetchFn } = makeFakeFetch({
+    '/bridge/v2/config': () => ({
+      ok: true,
+      revision: 1,
+      settings: { aiEnabled: true, allowedDms: ['919111111111@s.whatsapp.net'] },
+    }),
+    '/bridge/v2/jobs/prepare': (body) => ({
+      ok: true,
+      decision: 'prepared',
+      runToken: `tok_${body.jobId}`,
+    }),
+    '/bridge/v2/jobs/run': () => {
+      if (mode === 'fail') {
+        return { ok: true, decision: 'failed' };
+      }
+      return { ok: true, decision: 'ready', replyText: '**Done** with *progress*!' };
+    },
+  });
+
+  const { sock, sentMessages } = makeFakeSock();
+  const origSend = sock.sendMessage.bind(sock);
+  let throwOnEdit = false;
+  sock.sendMessage = async (jid, content, options = {}) => {
+    if (throwOnEdit && content?.edit) {
+      throw new Error('Edit not permitted');
+    }
+    return origSend(jid, content, options);
+  };
+
+  const bridge = new AssistantBridge({
+    webhookUrl: 'https://bot.example.workers.dev/webhook/whatsapp',
+    webhookSecret: 'sec',
+    instanceId: 'vm-progress',
+    dbPath: ':memory:',
+    logger: silentLogger,
+    fetchFn,
+    nowFn: () => now,
+    typingDelayMs: 0,
+    progressDelayMs: 0,
+  });
+  await bridge.init();
+  bridge.attachSocket(sock);
+  await bridge.onConnected();
+
+  // 1. Happy path: 1 progress send + 1 edit in-place
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        { key: { remoteJid: '919111111111@s.whatsapp.net', id: 'PROG_OK', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '!ai work' } },
+      ],
+    }),
+  );
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[0].content.text, '`WhatsApp AI`\n────────\n🌑 _✦ Thinking…_');
+  assert.ok(bridge.store.isBotMessage(sentMessages[0].options.messageId));
+  assert.equal(sentMessages[1].content.text, '`WhatsApp AI`\n────────\n*Done* with _progress_!');
+  assert.deepEqual(sentMessages[1].content.edit, {
+    remoteJid: '919111111111@s.whatsapp.net',
+    id: sentMessages[0].options.messageId,
+    fromMe: true,
+  });
+
+  // 2. Fallback path: edit throws -> falls back to new quoted reply with distinct outboundId
+  throwOnEdit = true;
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        { key: { remoteJid: '919111111111@s.whatsapp.net', id: 'PROG_FALLBACK', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '!ai fallback' } },
+      ],
+    }),
+  );
+  assert.equal(sentMessages.length, 4);
+  assert.equal(sentMessages[2].content.text, '`WhatsApp AI`\n────────\n🌑 _✦ Thinking…_');
+  assert.equal(sentMessages[3].content.text, '`WhatsApp AI`\n────────\n*Done* with _progress_!');
+  assert.equal(sentMessages[3].content.edit, undefined);
+  assert.notEqual(sentMessages[3].options.messageId, sentMessages[2].options.messageId);
+  assert.equal(sentMessages[3].options.quoted?.key?.id, 'PROG_FALLBACK');
+
+  // 3. Job failure after progress was sent: edits progress message to failure notice
+  throwOnEdit = false;
+  mode = 'fail';
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        { key: { remoteJid: '919111111111@s.whatsapp.net', id: 'PROG_FAIL', fromMe: false }, messageTimestamp: tsSec, message: { conversation: '!ai fail' } },
+      ],
+    }),
+  );
+  assert.equal(sentMessages.length, 6);
+  assert.equal(sentMessages[4].content.text, '`WhatsApp AI`\n────────\n🌑 _✦ Thinking…_');
+  assert.match(sentMessages[5].content.text, /could not complete/i);
+  assert.equal(sentMessages[5].content.edit.id, sentMessages[4].options.messageId);
+
+  await bridge.shutdown();
+});
+
+test('AssistantBridge integrates HistoryBackfill for owner summary and cancels pending backfill on disconnect', async () => {
+  const now = 1_700_000_000_000;
+  const tsSec = Math.floor(now / 1000);
+  const chatJid = '919888888888@s.whatsapp.net';
+
+  const { fetchFn, calls } = makeFakeFetch({
+    '/bridge/v2/config': () => ({ ok: true, revision: 1, settings: { aiEnabled: true } }),
+    '/bridge/v2/jobs/prepare': (body) => ({ ok: true, decision: 'prepared', runToken: `tok_${body.jobId}` }),
+    '/bridge/v2/jobs/run': () => ({ ok: true, decision: 'ready', replyText: 'Summary ready.' }),
+  });
+
+  const { sock, sentMessages } = makeFakeSock();
+  let bridgeRef = null;
+  sock.fetchMessageHistory = async (_count, _anchorKey, _tsMs) => {
+    setTimeout(() => {
+      void bridgeRef.handleMessagingHistorySet({
+        syncType: 6,
+        peerDataRequestSessionId: 'SESS_BACKFILL_1',
+        progress: 100,
+        messages: [
+          {
+            key: { remoteJid: chatJid, id: 'OLD_HIST_1', fromMe: false },
+            pushName: 'Kavi',
+            messageTimestamp: tsSec - 3600,
+            message: { conversation: 'Earlier dinner plan at 8pm' },
+          },
+        ],
+      });
+    }, 5);
+    return 'SESS_BACKFILL_1';
+  };
+
+  const bridge = new AssistantBridge({
+    webhookUrl: 'https://bot.example.workers.dev/webhook/whatsapp',
+    webhookSecret: 'sec',
+    instanceId: 'vm-backfill',
+    dbPath: ':memory:',
+    logger: silentLogger,
+    fetchFn,
+    nowFn: () => now,
+    typingDelayMs: 0,
+  });
+  bridgeRef = bridge;
+  await bridge.init();
+  bridge.attachSocket(sock);
+  await bridge.onConnected();
+
+  await Promise.all(
+    await bridge.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { remoteJid: chatJid, id: 'OWN_SUM_BF', fromMe: true },
+          messageTimestamp: tsSec,
+          message: { conversation: '!ai summarize last 10' },
+        },
+      ],
+    }),
+  );
+
+  assert.equal(sentMessages.length, 1);
+  const prep = calls.find((c) => c.pathname === '/bridge/v2/jobs/prepare' && c.body.messageId === 'OWN_SUM_BF');
+  assert.equal(prep.body.quotedContext.senderName, 'on_demand_history');
+  const histMsgs = JSON.parse(prep.body.quotedContext.textContent);
+  assert.ok(histMsgs.some((m) => m.text === 'Earlier dinner plan at 8pm'));
+
+  // Verify cancelPending on disconnect
+  let cancelCalled = false;
+  const origCancel = bridge.historyBackfill.cancelPending.bind(bridge.historyBackfill);
+  bridge.historyBackfill.cancelPending = (reason) => {
+    cancelCalled = reason;
+    return origCancel(reason);
+  };
+  bridge.onDisconnected();
+  assert.equal(cancelCalled, 'DISCONNECTED');
+
+  await bridge.shutdown();
+});
+
+
+test('bootstrap history seeds the local cache without invoking the assistant', async () => {
+  const nowMs = Date.now();
+  const bridge = new AssistantBridge({
+    webhookUrl: 'https://example.invalid/webhook/whatsapp',
+    webhookSecret: 'test-secret',
+    instanceId: 'test-bridge',
+    dbPath: ':memory:',
+    egressStateDir: null,
+    nowFn: () => nowMs,
+    fetchFn: async () => assert.fail('Bootstrap must not call the Worker'),
+  });
+  await bridge.init();
+  try {
+    const jid = '23456789@lid';
+    const pn = '15551234567@s.whatsapp.net';
+    const timestamp = Math.floor(nowMs / 1000) - 3 * 86400;
+    const event = {
+      syncType: proto.HistorySync.HistorySyncType.FULL,
+      lidPnMappings: [{ lid: jid, pn }],
+      contacts: [{ id: jid, phoneNumber: pn, name: 'Saved contact' }],
+      messages: [
+        { key: { remoteJid: jid, id: 'original' }, messageTimestamp: timestamp,
+          message: { conversation: '@ai a historical request' } },
+        { key: { remoteJid: jid, id: 'deleted' }, messageTimestamp: timestamp,
+          message: { conversation: 'This message was deleted' } },
+      ],
+    };
+    await bridge.handleMessagingHistorySet(event);
+    assert.deepEqual(bridge.store.getLiveMessages([pn]), []);
+    await bridge.handleMessagingHistorySet(event, { bootstrap: true });
+    await bridge.handleMessagingHistorySet(event, { bootstrap: true });
+    const [row, ...rest] = bridge.store.getLiveMessages([pn]);
+    assert.equal(rest.length, 0);
+    assert.equal(row.messageId, 'original');
+    assert.equal(row.timestampMs, timestamp * 1000);
+    assert.equal(row.senderName, 'Saved contact');
+    assert.equal(bridge.store.getLiveMessageKeys([pn])[0].key.remoteJid, jid);
+  } finally {
+    await bridge.shutdown();
   }
 });

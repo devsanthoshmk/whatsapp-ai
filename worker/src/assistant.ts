@@ -367,6 +367,24 @@ export async function handleBridgeArchive(
     return { status: 400, payload: { ok: false, error: 'Batch size exceeds 50 events' } };
   }
 
+  if (env.CHAT_ARCHIVE_DISABLED === 'true') {
+    // Acknowledge the batch so the bridge drops it, but do not persist chat
+    // content. get_chat reads the live bridge snapshot instead.
+    const revision = await getConfigRevision(env.DB);
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        archived: 0,
+        skipped: body.events.length,
+        reservedWrites: 0,
+        rowsWritten: 0,
+        revision,
+        disabled: true,
+      },
+    };
+  }
+
   const revision = await getConfigRevision(env.DB);
   const policyCache = new Map<string, { effectiveAllowed: boolean; archiveSinceMs: number }>();
 
@@ -691,6 +709,11 @@ export async function handleJobsPrepare(
 
   const contextPayload: Record<string, unknown> = {
     chatAliases: policy.aliasJids,
+    chatName: typeof body.chatName === 'string' ? body.chatName.slice(0, 120) : null,
+    senderName: typeof body.senderName === 'string' ? body.senderName.slice(0, 100) : null,
+    mentionedNames: Array.isArray(body.mentionedNames)
+      ? body.mentionedNames.filter((name) => typeof name === 'string').slice(0, 5).map((name) => name.slice(0, 100))
+      : [],
   };
   if (body.quotedContext && typeof body.quotedContext === 'object') {
     contextPayload.quotedContext = body.quotedContext;
@@ -747,7 +770,7 @@ export async function handleJobsPrepare(
 
   // Non-owner-command AI inference policy checks
   if (body.fromMe) {
-    if (!directives.hasAiPrefix) {
+    if (!directives.hasAiPrefix && body.addressedToBot !== true) {
       return {
         status: 200,
         payload: {
@@ -775,6 +798,15 @@ export async function handleJobsPrepare(
           chatOverride,
         },
       };
+    }
+    if (env.AI_REQUIRE_GROUP_SENDER_ALLOWLIST === 'true') {
+      const senderPolicy = await resolveChatPolicy(env.DB, env, actorJid);
+      if (senderPolicy.isGroup || !senderPolicy.effectiveAllowed) {
+        return {
+          status: 200,
+          payload: { ok: true, decision: 'rejected', jobId, errorCode: 'SENDER_NOT_ALLOWLISTED', allowMediaDownload: false, configRevision, chatOverride },
+        };
+      }
     }
     if (!directives.hasAiPrefix && body.addressedToBot !== true) {
       return {
@@ -804,6 +836,12 @@ export async function handleJobsPrepare(
           configRevision,
           chatOverride,
         },
+      };
+    }
+    if (env.AI_REQUIRE_DM_TRIGGER === 'true' && !directives.hasAiPrefix && body.addressedToBot !== true) {
+      return {
+        status: 200,
+        payload: { ok: true, decision: 'rejected', jobId, errorCode: 'DM_NOT_ADDRESSED', allowMediaDownload: false, configRevision, chatOverride },
       };
     }
   }
@@ -838,7 +876,7 @@ export async function handleJobsPrepare(
     };
   }
 
-  if (kind === 'media' && env.AI_MEDIA_ENABLED !== 'true') {
+  if (kind === 'media' && (env.AI_MEDIA_ENABLED !== 'true' || (attachmentKind === 'audio' && env.AI_AUDIO_ENABLED === 'false'))) {
     return {
       status: 200,
       payload: {
@@ -1058,7 +1096,12 @@ async function executeOwnerCommand(
   env: Env,
   row: AiJobRow,
   nowMs: number,
-): Promise<{ replyText: string; configRevision: number; writesUsed: number }> {
+): Promise<{
+  replyText: string;
+  configRevision: number;
+  writesUsed: number;
+  chatOverride?: ChatAiOverride;
+}> {
   const cmd = parseOwnerCommand(row.prompt, row.from_me === 1);
   if (!cmd) {
     return {
@@ -1078,10 +1121,12 @@ async function executeOwnerCommand(
     const siblingAliases = aliasJids.filter((j) => j !== targetJid);
 
     const existing = await env.DB.prepare(
-      `SELECT allow_state, archive_since_ms FROM chat_ai_settings WHERE chat_jid = ?`,
+      `SELECT allow_state, mode, archive_since_ms FROM chat_ai_settings WHERE chat_jid = ?`,
     )
       .bind(targetJid)
-      .first<{ allow_state: ChatAllowState; archive_since_ms: number }>();
+      .first<{ allow_state: ChatAllowState; mode: ChatAiMode; archive_since_ms: number }>();
+
+    const nextMode: ChatAiMode = existing?.mode ?? 'auto';
 
     const nextArchiveSince =
       existing?.allow_state === 'deny'
@@ -1119,6 +1164,13 @@ async function executeOwnerCommand(
       replyText: `AI enabled for ${targetJid} (revision ${rev}).`,
       configRevision: rev,
       writesUsed,
+      chatOverride: {
+        chatJid: targetJid,
+        allowState: 'allow',
+        mode: nextMode,
+        archiveSinceMs: nextArchiveSince,
+        updatedAt: nowMs,
+      },
     };
   }
 
@@ -1161,6 +1213,13 @@ async function executeOwnerCommand(
       replyText: `AI disabled for ${targetJid} (revision ${rev}).`,
       configRevision: rev,
       writesUsed,
+      chatOverride: {
+        chatJid: targetJid,
+        allowState: 'deny',
+        mode: 'auto',
+        archiveSinceMs: archiveSince,
+        updatedAt: nowMs,
+      },
     };
   }
 
@@ -1180,10 +1239,22 @@ async function executeOwnerCommand(
     writesUsed =
       extractRowsWritten(results[0], 2) + extractRowsWritten(results[1], 1);
     const rev = await getConfigRevision(env.DB);
+    const updatedRow = await env.DB.prepare(
+      `SELECT allow_state, mode, archive_since_ms FROM chat_ai_settings WHERE chat_jid = ?`,
+    )
+      .bind(row.chat_jid)
+      .first<{ allow_state: ChatAllowState; mode: ChatAiMode; archive_since_ms: number }>();
     return {
       replyText: `Chat AI mode set to ${cmd.mode} (revision ${rev}).`,
       configRevision: rev,
       writesUsed,
+      chatOverride: {
+        chatJid: row.chat_jid,
+        allowState: updatedRow?.allow_state ?? 'inherit',
+        mode: cmd.mode,
+        archiveSinceMs: updatedRow?.archive_since_ms ?? 0,
+        updatedAt: nowMs,
+      },
     };
   }
 
@@ -1521,6 +1592,7 @@ export async function handleJobsRun(
           replyText: cmdOutcome.replyText,
           neuronsUsed: 0,
           configRevision: cmdOutcome.configRevision,
+          chatOverride: cmdOutcome.chatOverride,
         },
       };
     } catch {
@@ -1539,7 +1611,13 @@ export async function handleJobsRun(
   }
 
   // AI Inference (text or media)
-  let savedContext: { chatAliases?: string[]; quotedContext?: QuotedMessageContext } = {};
+  let savedContext: {
+    chatAliases?: string[];
+    quotedContext?: QuotedMessageContext;
+    chatName?: string | null;
+    senderName?: string | null;
+    mentionedNames?: string[];
+  } = {};
   if (existing.context_json) {
     try {
       savedContext = JSON.parse(existing.context_json) as typeof savedContext;
@@ -1559,13 +1637,50 @@ export async function handleJobsRun(
     chatJids: policy.aliasJids,
     isGroup: policy.isGroup,
     archiveSinceMs: policy.archiveSinceMs,
+    includeLegacyMessages: existing.from_me === 1,
+    labels: {
+      chat: savedContext.chatName,
+      sender: savedContext.senderName,
+      mentioned: savedContext.mentionedNames,
+    },
     nowMs,
   };
 
   let neuronsUsed = 0;
   try {
+    // Recent completed turns also cover bridge restarts. Only owner jobs can use
+    // this context, and each query is confined to the current chat's aliases.
+    if (existing.from_me === 1) {
+      const previous = await env.DB.prepare(
+        `SELECT prompt, reply_text, finished_at FROM ai_jobs
+         WHERE chat_jid IN (${policy.aliasJids.map(() => '?').join(', ')})
+           AND from_me = 1 AND kind = 'text' AND state = 'ready'
+           AND finished_at >= ? AND finished_at <= ?
+         ORDER BY finished_at DESC LIMIT 6`,
+      )
+        .bind(...policy.aliasJids, Math.max(policy.archiveSinceMs, nowMs - 86_400_000), existing.created_at)
+        .all<{ prompt: string | null; reply_text: string | null; finished_at: number }>();
+      const turns = (previous.results ?? []).reverse().map((row) => ({
+        at: new Date(row.finished_at).toISOString(),
+        request: row.prompt?.slice(0, 240),
+        reply: row.reply_text?.slice(0, 400),
+      }));
+      if (turns.length > 0) {
+        savedContext.quotedContext = {
+          messageId: null,
+          senderName: 'Recent context from this chat',
+          textContent: JSON.stringify({ previousAssistantTurns: turns, recentMessages: savedContext.quotedContext?.textContent }),
+        };
+      }
+    }
+
+    const senderStillAllowed = existing.from_me === 1 || !policy.isGroup ||
+      env.AI_REQUIRE_GROUP_SENDER_ALLOWLIST !== 'true' ||
+      (await resolveChatPolicy(env.DB, env, existing.actor_jid)).effectiveAllowed;
     const outcome =
-      existing.kind === 'media'
+      existing.from_me !== 1 && (!policy.effectiveAllowed || !senderStillAllowed)
+        ? { ok: false as const, errorCode: 'ACCESS_REVOKED', neuronsUsed: 0 }
+        : existing.kind === 'media'
         ? await (async () => {
             if (!body.media || typeof body.media !== 'object') {
               return { ok: false as const, errorCode: 'MISSING_MEDIA_PAYLOAD', neuronsUsed: 0 };
@@ -1835,6 +1950,21 @@ export async function runScheduledCleanup(
     .run();
   const deletedGroupEvents = delGroupEvents.meta?.changes ?? 0;
   totalWrites += extractRowsWritten(delGroupEvents, deletedGroupEvents * 5);
+
+  // Agent memory is short-lived; expired rows are safe to purge every hour.
+  try {
+    const delConversations = await env.DB.prepare(
+      `DELETE FROM ai_conversations
+       WHERE chat_jid IN (
+         SELECT chat_jid FROM ai_conversations WHERE expires_at < ? ORDER BY expires_at ASC LIMIT ?
+       )`,
+    )
+      .bind(nowMs, perTableLimit)
+      .run();
+    totalWrites += extractRowsWritten(delConversations, delConversations.meta?.changes ?? 0);
+  } catch {
+    // Migration 0003 may not be applied yet on an older database.
+  }
 
   if (totalWrites > 0) {
     await addD1WritesEstimate(env.DB, dayUtc, totalWrites + 1, nowMs);

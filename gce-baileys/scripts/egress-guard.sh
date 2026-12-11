@@ -407,7 +407,7 @@ main() {
       else
         RELOAD_FROZEN=0
         local list_json kernel_app_used kernel_ssh_used kernel_app_limit kernel_ssh_limit
-        list_json="$("$NFT_BIN" -j list quotas inet "$NFT_TABLE" 2>/dev/null || true)"
+        list_json="$("$NFT_BIN" -j list table inet "$NFT_TABLE" 2>/dev/null || true)"
         kernel_app_used="$(extract_quota_field_from_json "$list_json" app_quota used || echo 0)"
         kernel_ssh_used="$(extract_quota_field_from_json "$list_json" ssh_quota used || echo 0)"
         kernel_app_limit="$(extract_quota_field_from_json "$list_json" app_quota bytes || echo 0)"
@@ -458,7 +458,7 @@ main() {
   if (( need_nft_reload == 1 && table_was_loaded == 1 && rollover == 0 && RELOAD_FROZEN == 0 )); then
     freeze_nft_egress
     local frozen_json delta_app delta_ssh
-    frozen_json="$("$NFT_BIN" -j list quotas inet "$NFT_TABLE")"
+    frozen_json="$("$NFT_BIN" -j list table inet "$NFT_TABLE")"
     delta_app="$(extract_quota_field_from_json "$frozen_json" app_quota used)"
     delta_ssh="$(extract_quota_field_from_json "$frozen_json" ssh_quota used)"
     APP_USED=$(( APP_BASE_USED + delta_app ))

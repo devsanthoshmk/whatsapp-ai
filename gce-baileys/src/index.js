@@ -16,6 +16,7 @@ import {
   normalizeMessagesUpdate,
   normalizeMessagesUpsert,
 } from './normalize.js';
+import { startSandboxState } from './sandbox-state.js';
 import { WebhookDispatcher } from './webhook.js';
 
 const WEBHOOK_URL = process.env.WEBHOOK_URL;
@@ -27,6 +28,8 @@ const LOG_PRESENCE = process.env.LOG_PRESENCE === 'true';
 const AI_ENABLED = process.env.AI_ENABLED === 'true';
 const AI_STATE_DB = process.env.AI_STATE_DB ?? DEFAULT_AI_STATE_DB;
 const EGRESS_STATE_DIR = process.env.EGRESS_STATE_DIR ?? '/var/lib/whatsapp-egress';
+const BOOTSTRAP_HISTORY = process.env.WHATSAPP_BOOTSTRAP_HISTORY === 'true';
+const DISCOVER_GROUP_NAME = process.env.AI_DISCOVER_GROUP_NAME ?? '';
 
 if (!WEBHOOK_URL || !WEBHOOK_SECRET) {
   console.error('Missing required env vars: WEBHOOK_URL and WEBHOOK_SECRET');
@@ -68,7 +71,10 @@ await fs.mkdir(AUTH_DIR, { recursive: true });
 
 let reconnectDelayMs = 2000;
 let currentSocket = null;
+let connectedSocket = null;
+const sandboxState = assistant ? await startSandboxState(assistant, () => connectedSocket) : null;
 let shuttingDown = false;
+let groupDiscoveryRan = false;
 
 async function startSocket() {
   if (shuttingDown) return;
@@ -81,8 +87,9 @@ async function startSocket() {
     version,
     auth: state,
     logger: logger.child({ module: 'baileys' }, { level: process.env.BAILEYS_LOG_LEVEL ?? 'warn' }),
-    browser: Browsers.ubuntu('WhatsApp-AI-Bridge'),
-    syncFullHistory: false,
+    browser: BOOTSTRAP_HISTORY ? Browsers.windows('Desktop') : Browsers.ubuntu('WhatsApp-AI-Bridge'),
+    syncFullHistory: BOOTSTRAP_HISTORY,
+    ...(BOOTSTRAP_HISTORY ? { shouldSyncHistoryMessage: () => true } : {}),
     markOnlineOnConnect: false, // Keep phone push notifications unaffected
     generateHighQualityLinkPreview: false,
     // Never fetch/cache media blobs automatically on the VM
@@ -100,8 +107,8 @@ async function startSocket() {
     const nowMs = Date.now();
 
     if (qr) {
-      qrcode.generate(qr, { small: true });
-      await fs.writeFile(QR_FILE, `${qr}\n`, 'utf8').catch(() => {});
+      if (!BOOTSTRAP_HISTORY) qrcode.generate(qr, { small: true });
+      await fs.writeFile(QR_FILE, `${qr}\n`, { mode: 0o600 }).catch(() => {});
       logger.info({ qrFile: QR_FILE }, 'New WhatsApp QR generated; scan in Linked Devices');
     }
 
@@ -131,16 +138,41 @@ async function startSocket() {
       ]);
     }
 
-    if (connection === 'open') {
+    if (connection === 'open' && currentSocket === sock) {
+      connectedSocket = sock;
       reconnectDelayMs = 2000;
       await fs.rm(QR_FILE, { force: true }).catch(() => {});
       logger.info({ selfJid: sock.user?.id, selfName: sock.user?.name, aiEnabled: AI_ENABLED }, 'WhatsApp Web connected');
       if (assistant) {
         void assistant.onConnected();
       }
+      if (DISCOVER_GROUP_NAME && !groupDiscoveryRan) {
+        groupDiscoveryRan = true;
+        void (async () => {
+          try {
+            const groups = await sock.groupFetchAllParticipating();
+            const matchingGroupJids = Object.values(groups ?? {})
+              .filter((group) => group?.subject === DISCOVER_GROUP_NAME && group?.id)
+              .map((group) => group.id);
+            logger.info(
+              {
+                matchCount: matchingGroupJids.length,
+                matchingGroupJids,
+              },
+              'Completed one-shot AI_DISCOVER_GROUP_NAME lookup',
+            );
+          } catch (err) {
+            logger.warn(
+              { err: err?.message ?? String(err) },
+              'One-shot AI_DISCOVER_GROUP_NAME lookup failed',
+            );
+          }
+        })();
+      }
     }
 
     if (connection === 'close') {
+      if (connectedSocket === sock) connectedSocket = null;
       const shouldReconnect = reasonCode !== DisconnectReason.loggedOut;
       logger.warn({ reasonCode, shouldReconnect }, 'WhatsApp connection closed');
       if (shouldReconnect && !shuttingDown) {
@@ -151,6 +183,13 @@ async function startSocket() {
         logger.error('Session logged out from WhatsApp; clear AUTH_DIR and re-pair via QR');
       }
     }
+  });
+
+  // History events only populate the bridge cache or resolve an on-demand request.
+  sock.ev.on('messaging-history.set', (historySet) => {
+    if (!assistant || currentSocket !== sock) return;
+    void assistant.handleMessagingHistorySet(historySet, { bootstrap: BOOTSTRAP_HISTORY })
+      .catch(() => logger.warn({ syncType: historySet.syncType }, 'Could not ingest WhatsApp history batch'));
   });
 
   // Incoming & outgoing messages (DMs, groups, quotes, reactions, stubs)
@@ -400,6 +439,7 @@ async function startSocket() {
 
 async function shutdown(signal) {
   shuttingDown = true;
+  sandboxState?.close();
   logger.info({ signal }, 'Shutting down Baileys bridge');
   if (assistant) {
     await assistant.shutdown();

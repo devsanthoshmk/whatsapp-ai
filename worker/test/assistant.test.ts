@@ -521,6 +521,30 @@ describe('Policy, allowlist/deny precedence & alias resolution', () => {
       AI_ALLOWLIST_SEED_JSON: JSON.stringify([seedDm, allowGroup]),
     });
 
+    const strict = makeEnv(db, {
+      AI: ai,
+      AI_ALLOWLIST_SEED_JSON: JSON.stringify([seedDm, allowGroup]),
+      AI_REQUIRE_DM_TRIGGER: 'true',
+      AI_REQUIRE_GROUP_SENDER_ALLOWLIST: 'true',
+    });
+    const strictRequest = {
+      instanceId: TEST_INSTANCE,
+      triggerMessageId: 'strict-trigger',
+      fromMe: false,
+    };
+    const ordinaryDm = await handleJobsPrepare(strict, {
+      ...strictRequest, jobId: 'strict-ordinary', chatJid: lidAlias, actorJid: lidAlias, prompt: 'hello',
+    }, now);
+    expect(ordinaryDm.payload.errorCode).toBe('DM_NOT_ADDRESSED');
+    const outsiderInGroup = await handleJobsPrepare(strict, {
+      ...strictRequest, jobId: 'strict-outsider', chatJid: allowGroup, actorJid: unlistedChat, prompt: '@ai tell a joke',
+    }, now);
+    expect(outsiderInGroup.payload.errorCode).toBe('SENDER_NOT_ALLOWLISTED');
+    const allowedInGroup = await handleJobsPrepare(strict, {
+      ...strictRequest, jobId: 'strict-insider', chatJid: allowGroup, actorJid: lidAlias, prompt: '@ai-s explain tides',
+    }, now - 60_000);
+    expect(allowedInGroup.payload.decision).toBe('prepared');
+
     // 1. Seeded DM via @lid alias (fromMe: false) -> prepared
     const dmViaLid = await handleJobsPrepare(
       env,
@@ -1137,7 +1161,7 @@ describe('Granite tool loop, media models, dual personality routing & cross-chat
     expect(r1.payload.decision).toBe('ready');
     expect(r1.payload.neuronsUsed).toBe(60);
     expect(r1.payload.toolsUsed).toEqual(['search_messages', 'get_recent_calls']); // max 2!
-    expect(r1.payload.tone).toBe('serious'); // retrieval switched auto -> serious
+    expect(r1.payload.tone).toBe('fun'); // auto mode keeps the default fun voice even after retrieval
     expect(String(r1.payload.replyText).length).toBe(2000); // capped at 2,000 chars!
     expect(calls).toHaveLength(2);
     expect(Array.isArray(calls[0].input.tools)).toBe(true);
@@ -1172,7 +1196,7 @@ describe('Granite tool loop, media models, dual personality routing & cross-chat
     expect(r2.payload.neuronsUsed).toBe(30);
     expect(calls).toHaveLength(1);
     const sysFun = (calls[0].input.messages as Array<{ role: string; content: string }>)[0].content;
-    expect(sysFun.toLowerCase()).toContain('sarcastic');
+    expect(sysFun.toLowerCase()).toContain('warm and relaxed');
 
     // 3. --serious flag on casual prompt in auto mode -> switches to 'serious'
     calls.length = 0;
@@ -1196,7 +1220,7 @@ describe('Granite tool loop, media models, dual personality routing & cross-chat
     );
     expect(r3.payload.tone).toBe('serious');
 
-    // 4. Direct summary (!ai summarize 10) -> 1 Granite call with tools disabled, 30 neurons
+    // 4. Direct summary in auto mode stays fun; @ai-s forces serious
     calls.length = 0;
     const p4 = await handleJobsPrepare(
       env,
@@ -1218,10 +1242,37 @@ describe('Granite tool loop, media models, dual personality routing & cross-chat
       now + 90_100,
     );
     expect(r4.payload.decision).toBe('ready');
-    expect(r4.payload.tone).toBe('serious');
+    expect(r4.payload.tone).toBe('fun');
     expect(r4.payload.neuronsUsed).toBe(30);
     expect(calls).toHaveLength(1);
     expect(calls[0].input.tools).toBeUndefined();
+    const summarySystem = (calls[0].input.messages as Array<{ role: string; content: string }>)[0].content;
+    expect(summarySystem.toLowerCase()).toContain('warm and relaxed');
+
+    // 4b. @ai-s summary -> serious tone and serious system instructions
+    calls.length = 0;
+    const p4s = await handleJobsPrepare(
+      env,
+      {
+        instanceId: TEST_INSTANCE,
+        jobId: 'summary-serious-1',
+        chatJid: chatB,
+        actorJid: chatB,
+        triggerMessageId: 't4s',
+        fromMe: true,
+        prompt: '@ai-s summarize 5',
+      },
+      now + 95_000,
+    );
+    const r4s = await handleJobsRun(
+      env,
+      { instanceId: TEST_INSTANCE, jobId: 'summary-serious-1', runToken: String(p4s.payload.runToken) },
+      now + 95_100,
+    );
+    expect(r4s.payload.tone).toBe('serious');
+    const seriousSystem = (calls[0].input.messages as Array<{ role: string; content: string }>)[0].content;
+    expect(seriousSystem).not.toContain('warm and relaxed');
+    expect(seriousSystem.toLowerCase()).toContain('without jokes or sarcasm');
 
     // 5. Image Vision call -> { messages, image: dataUrl, max_tokens: 256 }, 200 neurons
     calls.length = 0;
@@ -1323,7 +1374,7 @@ describe('Granite tool loop, media models, dual personality routing & cross-chat
     expect(docUserMsg).toContain('<untrusted_document>');
     expect(docUserMsg).toContain('Milestone 1');
 
-    // 8. Coding/work query in auto mode -> switches to 'serious'; prompt injection closing tag escaped
+    // 8. Coding/work query in auto mode stays fun; prompt injection closing tag escaped
     calls.length = 0;
     const pCode = await handleJobsPrepare(
       env,
@@ -1343,7 +1394,7 @@ describe('Granite tool loop, media models, dual personality routing & cross-chat
       { instanceId: TEST_INSTANCE, jobId: 'code-1', runToken: String(pCode.payload.runToken) },
       now + 180_100,
     );
-    expect(rCode.payload.tone).toBe('serious');
+    expect(rCode.payload.tone).toBe('fun');
     const codeUserMsg = (calls[0].input.messages as Array<{ role: string; content: string }>)[1].content;
     expect(codeUserMsg).toContain('<\\/untrusted_user_message>');
 

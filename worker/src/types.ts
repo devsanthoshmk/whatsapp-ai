@@ -1,4 +1,13 @@
+export interface AssistantToolTrace {
+  name: string;
+  arguments: Record<string, unknown>;
+  durationMs: number;
+  result?: unknown;
+  failed?: boolean;
+}
+
 export interface Env {
+  onAssistantTool?: (trace: AssistantToolTrace) => void;
   DB: D1Database;
   WEBHOOK_SECRET: string;
   ADMIN_TOKEN: string;
@@ -11,11 +20,30 @@ export interface Env {
   // Phase 2 AI Assistant & V2 Bridge settings
   AI_ENABLED?: string;
   AI_MEDIA_ENABLED?: string;
+  AI_AUDIO_ENABLED?: string;
+  AI_REQUIRE_DM_TRIGGER?: string;
+  AI_REQUIRE_GROUP_SENDER_ALLOWLIST?: string;
   AI_BRIDGE_INSTANCE_ID?: string;
   AI_ALLOWLIST_SEED_JSON?: string;
+  /**
+   * When "true", D1 no longer stores WhatsApp chat content. The bridge archive
+   * and the legacy v1 webhook accept requests but persist nothing; get_chat
+   * reads only the live bridge snapshot. D1 keeps AI settings, job state,
+   * usage, and temporary AI conversation memory.
+   */
+  CHAT_ARCHIVE_DISABLED?: string;
   AI_TEXT_MODEL?: string;
+  AI_ROAST_MODEL?: string;
   AI_VISION_MODEL?: string;
   AI_AUDIO_MODEL?: string;
+  // Google Gemini agent (primary text path when GEMINI_API_KEY is set)
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+  GEMINI_MAX_STEPS?: string;
+  AGENT_MEMORY_TTL_MS?: string;
+  ASSISTANT_TIMEZONE?: string;
+  /** Test-only transport injection; ignored by Cloudflare. */
+  GEMINI_FETCH?: typeof fetch;
 }
 
 export type BaileysEventType =
@@ -64,7 +92,7 @@ export const BRIDGE_V2_BODY_CAPS = {
 
 export const DEFAULT_AI_MODELS = {
   TEXT: '@cf/ibm-granite/granite-4.0-h-micro',
-  VISION: '@cf/meta/llama-3.2-11b-vision-instruct',
+  VISION: '@cf/google/gemma-4-26b-a4b-it',
   AUDIO: '@cf/openai/whisper-large-v3-turbo',
 } as const;
 
@@ -155,6 +183,7 @@ export interface JobsPrepareRequest {
   prompt?: string | null;
   addressedToBot?: boolean;
   chatName?: string | null;
+  mentionedNames?: string[];
   senderName?: string | null;
   chatAliases?: string[];
   actorAliases?: string[];

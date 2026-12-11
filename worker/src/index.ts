@@ -195,6 +195,12 @@ export default {
         return json({ ok: false, error: 'Batch size exceeds 25 events' }, 400);
       }
 
+      if (env.CHAT_ARCHIVE_DISABLED === 'true') {
+        // Legacy Phase 1 ingest is acknowledged but not persisted. Chat content
+        // is read live from the bridge; D1 stores AI state only.
+        return json({ ok: true, ingested: 0, statementsExecuted: 0, disabled: true });
+      }
+
       const result = await ingestEvents(env, events);
       console.log(
         JSON.stringify({

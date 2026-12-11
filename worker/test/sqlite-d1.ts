@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,10 +59,12 @@ type BoundOp = {
 
 export function createTestD1Database(): { db: D1Database; rawDb: SqliteDatabaseSync } {
   const rawDb = new DatabaseSync(':memory:');
-  const initSql = readFileSync(resolve(MIGRATIONS_DIR, '0001_init.sql'), 'utf8');
-  const v2Sql = readFileSync(resolve(MIGRATIONS_DIR, '0002_assistant.sql'), 'utf8');
-  rawDb.exec(initSql);
-  rawDb.exec(v2Sql);
+  const migrations = readdirSync(MIGRATIONS_DIR)
+    .filter((file) => file.endsWith('.sql'))
+    .sort();
+  for (const file of migrations) {
+    rawDb.exec(readFileSync(resolve(MIGRATIONS_DIR, file), 'utf8'));
+  }
 
   const normalizeArgs = (args: unknown[]): Array<string | number | Uint8Array | null> =>
     args.map((v) => {

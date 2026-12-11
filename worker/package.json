@@ -9,7 +9,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "db:migrate:local": "wrangler d1 migrations apply whatsapp-ai-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply whatsapp-ai-db --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply whatsapp-ai-db --remote",
+    "sandbox": "vite-node sandbox/server.ts",
+    "sandbox:cli": "node sandbox/cli.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250401.0",

@@ -12,11 +12,24 @@ MAX_DAILY_AI_NEURONS = "8500"
 # Phase 2 AI Assistant & V2 Bridge settings
 AI_ENABLED = "false"
 AI_MEDIA_ENABLED = "false"
+AI_AUDIO_ENABLED = "false"
+AI_REQUIRE_DM_TRIGGER = "true"
+AI_REQUIRE_GROUP_SENDER_ALLOWLIST = "true"
 AI_BRIDGE_INSTANCE_ID = "whatsapp-baileys-vm"
 AI_ALLOWLIST_SEED_JSON = "[]"
+# D1 holds AI settings, job state, usage, and temporary AI conversation memory.
+# WhatsApp message/call/contact history stays on the bridge and is read live.
+CHAT_ARCHIVE_DISABLED = "true"
+AI_ROAST_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 AI_TEXT_MODEL = "@cf/ibm-granite/granite-4.0-h-micro"
-AI_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
+AI_VISION_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 AI_AUDIO_MODEL = "@cf/openai/whisper-large-v3-turbo"
+
+# Google Gemini agent (text replies). Set GEMINI_API_KEY as a Worker secret.
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MAX_STEPS = "4"
+AGENT_MEMORY_TTL_MS = "21600000"
+ASSISTANT_TIMEZONE = "Asia/Kolkata"
 
 # Dedicated D1 database for whatsapp-ai (isolated from other account databases)
 [[d1_databases]]
