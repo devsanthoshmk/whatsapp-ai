@@ -1,0 +1,19 @@
+name = "whatsapp-baileys-demo"
+main = "index.js"
+compatibility_date = "2026-08-04"
+compatibility_flags = ["nodejs_compat", "websocket_standard_binary_type"]
+preview_urls = false
+
+[observability]
+enabled = false
+
+[[durable_objects.bindings]]
+name = "SESSION"
+class_name = "Session"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Session"]
+
+[build]
+command = "node prepare.mjs"

@@ -8,3 +8,4 @@ latest-qr.txt
 queue.jsonl
 .playwright-cli/
 dist/
+/.rebuild-backup/
