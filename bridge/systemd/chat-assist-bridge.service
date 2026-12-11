@@ -1,0 +1,42 @@
+[Unit]
+Description=Chat Assist WhatsApp bridge
+Wants=network-online.target
+After=network-online.target whatsapp-egress-guard.service
+Requires=whatsapp-egress-guard.service
+Conflicts=whatsapp-baileys.service
+
+[Service]
+Type=simple
+User=chat-assist
+Group=chat-assist
+WorkingDirectory=/opt/chat-assist-bridge
+EnvironmentFile=/etc/chat-assist-bridge/config
+LoadCredential=state-key:/etc/chat-assist-bridge/state-key
+LoadCredential=api-token:/etc/chat-assist-bridge/api-token
+LoadCredential=webhook-key:/etc/chat-assist-bridge/webhook-key
+Environment=STATE_KEY_FILE=%d/state-key BRIDGE_TOKEN_FILE=%d/api-token WEBHOOK_KEY_FILE=%d/webhook-key
+StateDirectory=chat-assist-bridge
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=+/usr/sbin/nft list table inet whatsapp_egress
+ExecStart=/usr/bin/flock --nonblock --no-fork /var/lib/chat-assist-bridge/session.lock /usr/bin/node --max-old-space-size=256 dist/src/main.js
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10s
+TimeoutStopSec=15s
+MemoryHigh=384M
+MemoryMax=512M
+TasksMax=32
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

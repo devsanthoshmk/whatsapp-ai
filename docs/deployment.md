@@ -3,7 +3,7 @@
 Last verified: 2026-12-11. The previous deployment pipeline is archived and scheduled for a
 rebuild; this file is the deployment material that stays in the checkout. It contains identifiers
 and access instructions only. It must never contain secret values, the billing account ID, or
-WhatsApp content.
+WhatsApp content. For the new bridge, use the [deployment and API guide](bridge.md).
 
 ## Live inventory
 
@@ -11,7 +11,7 @@ WhatsApp content.
 | --- | --- |
 | GCP project | `whatsapp-ai-bridge-261210` |
 | VM | `whatsapp-baileys-vm`, zone `us-central1-a`, status `RUNNING` (checked 2026-12-11) |
-| Machine shape | `e2-micro`, Debian 12, 10 GB `pd-standard`, IPv6-only external, no external IPv4 |
+| Machine shape | `e2-micro`, Debian 12, 10 GB `pd-standard`, Premium Tier IPv6-only external, no external IPv4 |
 | VPC | network `whatsapp-ipv6-net`, subnet `whatsapp-ipv6-subnet` (`us-central1`, `IPV4_IPV6`, external IPv6, private Google access) |
 | VM internal address | `10.10.0.2`, external IPv6 `2600:1900:4000:1933:0:0:0:0` |
 | VM runtime | Node `v22.20.0`, `whatsapp-baileys.service`, `whatsapp-egress-guard.timer` both `active` |
