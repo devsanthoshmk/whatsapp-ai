@@ -1,0 +1,24 @@
+name = "chat-assist-queue-test"
+main = "index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[[queues.producers]]
+binding = "WHATSAPP_EVENTS"
+queue = "chat-assist-queue-test-events"
+
+[[queues.consumers]]
+queue = "chat-assist-queue-test-events"
+max_batch_size = 5
+max_batch_timeout = 1
+max_retries = 3
+dead_letter_queue = "chat-assist-queue-test-dead-letter"
+
+[[durable_objects.bindings]]
+name = "RECEIPTS"
+class_name = "QueueReceipts"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QueueReceipts"]

@@ -1,0 +1,17 @@
+{
+  "name": "chat-assist-queue-test",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test *.test.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261209.1",
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}

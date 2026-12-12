@@ -1,0 +1,37 @@
+name = "chat-assist-queue-fault-harness"
+main = "harness-worker.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+HARNESS_DEAD_LETTER_QUEUE = "chat-assist-queue-fault-dead-letter"
+
+[[queues.producers]]
+binding = "WHATSAPP_EVENTS"
+queue = "chat-assist-queue-fault-events"
+
+[[queues.consumers]]
+queue = "chat-assist-queue-fault-events"
+max_batch_size = 5
+max_batch_timeout = 1
+max_retries = 3
+dead_letter_queue = "chat-assist-queue-fault-dead-letter"
+
+[[queues.consumers]]
+queue = "chat-assist-queue-fault-dead-letter"
+max_batch_size = 5
+max_batch_timeout = 1
+max_retries = 1
+
+[[durable_objects.bindings]]
+name = "RECEIPTS"
+class_name = "QueueReceipts"
+
+[[durable_objects.bindings]]
+name = "OBSERVATIONS"
+class_name = "FaultObservations"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QueueReceipts", "FaultObservations"]
