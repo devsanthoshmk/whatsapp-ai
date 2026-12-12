@@ -22,6 +22,8 @@ Before you finish any change here:
 
 ## Rules
 
+- Estimate Workers, Durable Object, D1, Workers AI and R2 usage against the root `AGENTS.md`
+  ceilings before adding work. At 70%, stop and escalate; fail closed instead of overage.
 - No second WhatsApp socket. Replies go through the bridge.
 - No AI, archive or search on the bridge.
 - Effect idempotency by session + WhatsApp message key, not only envelope ID.

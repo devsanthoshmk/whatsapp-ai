@@ -40,8 +40,11 @@ contract; it must not import the other phase's internals.
 - **Deduplicate effects by session + WhatsApp message key**, not only by envelope ID.
   WhatsApp can re-emit the same message under a new event ID.
 - **No secrets on the wire to the browser.** The Worker holds bridge and Access credentials.
-- **Zero cost.** No paid Cloudflare plan, paid GCP resource, external IPv4, NAT, load
-  balancer, snapshot or log sink without explicit approval.
+- **Free-tier ceilings are design constraints.** Estimate against the table in
+  [`AGENTS.md`](../AGENTS.md#free-tier-ceilings). At 70% of a ceiling, stop and escalate.
+  Fail closed instead of overage, and never auto-upgrade.
+- **No paid resource without approval.** No paid Cloudflare plan, paid model, paid GCP
+  resource, external IPv4, NAT, load balancer, snapshot or log sink.
 
 ## Data ownership
 

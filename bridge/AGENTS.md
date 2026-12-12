@@ -15,6 +15,12 @@ Before you finish any change here:
 
 Do not duplicate contract text in `README.md`; link to the owning doc.
 
+## Free-tier budget
+
+The ceilings and the 70% escalation rule are in the root `AGENTS.md`. Before raising webhook
+concurrency, media caps, retention or cache size, estimate requests, egress and disk. At 70%
+of a ceiling, stop and escalate; never raise a cap to absorb load.
+
 ## Checks
 
 ```sh

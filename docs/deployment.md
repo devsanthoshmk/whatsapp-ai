@@ -112,10 +112,36 @@ When the source exists:
 
 ## Cost guardrails
 
-- Workers Free only; no paid plan.
-- Queues Free: 10,000 operations/day and 24-hour retention. Retries cost operations.
-- D1/DO: row reads/writes and SQLite storage are finite. Sample real batch sizes.
-- GCP: free `e2-micro` capacity, standard disk, IPv6 egress ledger and hard cutoff. Verify
-  current official pricing before any change.
-- Alerts are not a guarantee. If a configuration cannot guarantee zero cost, stop and flag
-  it.
+The binding ceilings and the 70% escalation rule are in
+[`AGENTS.md`](../AGENTS.md#free-tier-ceilings). This section is the operational budget.
+
+Verified 2026-12-13 against the official pages:
+
+- Workers limits: <https://developers.cloudflare.com/workers/platform/limits/>
+- Workers pricing: <https://developers.cloudflare.com/workers/platform/pricing/>
+- Queues pricing: <https://developers.cloudflare.com/queues/platform/pricing/>
+- D1 pricing: <https://developers.cloudflare.com/d1/platform/pricing/>
+- Durable Objects pricing: <https://developers.cloudflare.com/durable-objects/platform/pricing/>
+- Workers AI pricing: <https://developers.cloudflare.com/workers-ai/platform/pricing/>
+- R2 pricing: <https://developers.cloudflare.com/r2/pricing/>
+- GCP Free Tier: <https://cloud.google.com/free/docs/free-cloud-features#compute>
+
+Budget math:
+
+- **Queue:** one small delivery is write + read + delete, so about 3 operations. 10,000/day
+  allows roughly 3,333 deliveries before retries, dead-letter and other consumers. A second
+  consumer or a retry adds operations.
+- **Workers:** every event wake, relay RPC and health poll counts toward 100,000/day. A
+  one-minute poll alone is 1,440/day.
+- **Durable Objects:** an always-on 128 MB object is about 11,059 GB-s/day, 85% of the 13,000
+  free duration. Use the WebSocket Hibernation API; never pin an idle object.
+- **D1:** 100,000 writes/day is the first limit to hit under chat volume. Batch writes; move
+  history to R2 or a bounded cache if it grows.
+- **Workers AI:** 10,000 neurons/day. One large answer can consume a visible share; check the
+  model's neuron cost before enabling it.
+- **GCP:** 1 GB/month egress. The guard budget is 700 MiB app plus 32 MiB SSH; keep it. No
+  external IPv4, balanced disk or snapshots.
+- **R2:** 10 GB-month; overage bills automatically, so it needs explicit approval even though
+  it has a free allowance.
+
+If a change cannot be shown to stay inside these numbers, stop and escalate before deploying.

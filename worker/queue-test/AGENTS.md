@@ -15,6 +15,8 @@ Before you finish any change here:
 
 ## Rules
 
+- Queue operations are the binding limit: about 3 per small delivery. Estimate retries,
+  dead-letter and extra consumers against the root `AGENTS.md` ceiling and stop at 70%.
 - Acknowledge only after the durable receipt/effect exists.
 - Deduplicate envelopes by ID; Phase 3 deduplicates effects by message key.
 - The bridge → queue hop is lossy. Never describe it as lossless.
