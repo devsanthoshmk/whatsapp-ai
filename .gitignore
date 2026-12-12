@@ -9,3 +9,15 @@ queue.jsonl
 .playwright-cli/
 dist/
 /.rebuild-backup/
+
+# Commit placeholders only. Keep local secret files and state out of Git.
+!.env.example
+.env/
+.env.*/
+.envs/
+.dev.vars
+.dev.vars.*
+.secrets/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

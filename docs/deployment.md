@@ -5,7 +5,7 @@ rebuild; this file is the deployment material that stays in the checkout. It con
 and access instructions only. It must never contain secret values, the billing account ID, or
 WhatsApp content. For the new bridge, use the [deployment and API guide](bridge.md).
 
-## Live inventory
+## Inventory recorded on 2026-12-11
 
 | Component | Location |
 | --- | --- |
@@ -89,13 +89,13 @@ The local `.env.secrets` is Git-ignored by the `.env.*` rule and is a scratch co
 values into a shell. No script reads it automatically. Keep it that way; do not commit secrets,
 QR codes, or captured WhatsApp content.
 
-## Persistent state to preserve
+## Previous deployment state
 
-Any future redeploy must keep these paths intact:
+These paths describe the previous release. For a Phase 1 bridge installation, preserve its configured SQLite state and keys using the [bridge guide](bridge.md). Preserve the VM egress ledger across releases. The new bridge has no local webhook retry queue. See the [Phase 2 plan](event-log-plan.md) for Cloudflare-side event storage.
 
 - `/var/lib/whatsapp-baileys/auth` — linked-device credentials; losing it forces a new QR pairing.
 - `/var/lib/whatsapp-baileys/assistant.sqlite` — bridge-side AI/job state.
-- `/var/lib/whatsapp-baileys/queue.jsonl` — unsent webhook retry queue.
+- `/var/lib/whatsapp-baileys/queue.jsonl` — legacy unsent webhook retry queue.
 - `/var/lib/whatsapp-egress` — monthly egress ledger and cutoff flags. Deleting it resets the
   accounting and can overspend the free egress allowance.
 - `/etc/whatsapp-baileys/env` — runtime configuration and webhook secret.

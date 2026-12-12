@@ -1,14 +1,33 @@
-import { Archive } from './archive.js';
+import type { ArchiveData } from './archive';
+import type { BaileysEventMap, GroupMetadata, SignalDataTypeMap, SignalKeyStore, WAMessage, WASocket } from 'baileys';
+import { Archive } from './archive';
 import { DurableObject } from 'cloudflare:workers';
 import makeSocket, { BufferJSON, DisconnectReason, fetchLatestBaileysVersion, initAuthCreds, jidNormalizedUser, proto } from 'baileys';
 
-const logger = { level: 'silent', child: () => logger };
-for (const level of ['trace', 'debug', 'info', 'warn', 'error', 'fatal']) {
-  logger[level] = () => {};
+interface Env {
+  ADMIN_TOKEN?: string;
+  SESSION: DurableObjectNamespace<Session>;
+}
+
+const noop = () => {};
+const logger = {
+  level: 'silent', child: () => logger,
+  trace: noop, debug: noop, info: noop, warn: noop, error: noop, fatal: noop,
+};
+
+function describeError(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  const output = error instanceof Error && 'output' in error ? error.output : undefined;
+  const code = typeof output === 'object' && output && 'statusCode' in output &&
+    typeof output.statusCode === 'number' ? output.statusCode : undefined;
+  const data = error instanceof Error && 'data' in error ? error.data : undefined;
+  const cause = typeof data === 'object' && data && 'firstCause' in data &&
+    typeof data.firstCause === 'string' ? data.firstCause.replace(/[0-9]{5,}/g, '[redacted]') : undefined;
+  return { message, code, cause };
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request: Request, env: Env) {
     if (!env.ADMIN_TOKEN ||
         request.headers.get('Authorization') !== `Bearer ${env.ADMIN_TOKEN}`) {
       return new Response(null, { status: 404 });
@@ -20,24 +39,24 @@ export default {
   },
 };
 
-export class Session extends DurableObject {
-  socket;
-  connecting;
-  status = { connection: 'idle' };
-  qr;
-  received = new Map();
+export class Session extends DurableObject<Env> {
+  socket?: WASocket;
+  connecting?: Promise<void>;
+  status: { connection: string; savedCredentials?: boolean; code?: number; error?: string } = { connection: 'idle' };
+  qr?: string;
+  received = new Map<string, string>();
   historyMessages = 0;
-  textMessages = [];
+  textMessages: { chat: string; fromMe: boolean; text: string }[] = [];
   archive = new Archive(this.ctx.storage);
-  historyResults = new Map();
+  historyResults = new Map<string, number>();
 
   async connect() {
     const storage = this.ctx.storage;
-    const saved = await storage.get('creds');
+    const saved = await storage.get<string>('creds');
     const creds = saved ? JSON.parse(saved, BufferJSON.reviver) : initAuthCreds();
-    const keys = {
-      async get(type, ids) {
-        const entries = await storage.get(ids.map(id => `key:${type}:${id}`));
+    const keys: SignalKeyStore = {
+      async get<T extends keyof SignalDataTypeMap>(type: T, ids: string[]) {
+        const entries = await storage.get<string>(ids.map(id => `key:${type}:${id}`));
         return Object.fromEntries(ids.flatMap(id => {
           const value = entries.get(`key:${type}:${id}`);
           if (value === undefined) return [];
@@ -45,7 +64,7 @@ export class Session extends DurableObject {
           return [[id, type === 'app-state-sync-key'
             ? proto.Message.AppStateSyncKeyData.fromObject(decoded)
             : decoded]];
-        }));
+        })) as Record<string, SignalDataTypeMap[T]>;
       },
       async set(data) {
         await storage.transaction(async txn => {
@@ -71,12 +90,12 @@ export class Session extends DurableObject {
       defaultQueryTimeoutMs: 15000,
     });
     this.socket = socket;
-    this.ctx.waitUntil(new Promise(resolve => socket.ws.once('close', resolve)));
+    this.ctx.waitUntil(new Promise<void>(resolve => socket.ws.once('close', () => resolve())));
     this.status = { connection: 'connecting', savedCredentials: Boolean(saved) };
     socket.ev.on('creds.update', () => {
       this.ctx.waitUntil(storage.put('creds', JSON.stringify(creds, BufferJSON.replacer)));
     });
-    const count = (messages, history = false) => {
+    const count = (messages: WAMessage[], history = false) => {
       if (history) this.historyMessages += messages.length;
       for (const { key, message } of messages) {
         if (!key.id || !key.remoteJid) continue;
@@ -88,7 +107,7 @@ export class Session extends DurableObject {
         }
       }
     };
-    const save = data => this.archive.save(data);
+    const save = (data: ArchiveData) => this.archive.save(data);
     socket.ev.on('messages.upsert', ({ messages }) => {
       save({ messages });
       count(messages);
@@ -114,7 +133,7 @@ export class Session extends DurableObject {
       }
       if (connection === 'close') {
         if (this.socket === socket) this.socket = undefined;
-        const code = lastDisconnect?.error?.output?.statusCode;
+        const { code } = describeError(lastDisconnect?.error);
         this.status = { ...this.status, connection, code, error: lastDisconnect?.error?.message };
         if (code === DisconnectReason.restartRequired) {
           this.ctx.waitUntil(storage.sync().then(() => this.connect()));
@@ -123,12 +142,13 @@ export class Session extends DurableObject {
     });
   }
 
-  async fetch(request) {
+  async fetch(request: Request) {
     const url = new URL(request.url);
     const params = url.searchParams;
     const route = `${request.method} ${url.pathname}`;
     const chat = params.get('chat');
-    const limit = Math.max(1, Math.min(100, Number.parseInt(params.get('limit'), 10) || 20));
+    const active = this.socket;
+    const limit = Math.max(1, Math.min(100, Number.parseInt(params.get('limit') ?? '', 10) || 20));
     if (route === 'POST /connect') {
       try {
         if (!this.socket) {
@@ -136,7 +156,7 @@ export class Session extends DurableObject {
           await this.connecting;
         }
       } catch (error) {
-        return Response.json({ error: error.message, cause: error.data?.firstCause?.replace(/[0-9]{5,}/g, '[redacted]') }, { status: 500 });
+        return Response.json({ error: describeError(error).message, cause: describeError(error).cause }, { status: 500 });
       }
     } else if (route === 'POST /disconnect') {
       await this.connecting;
@@ -145,21 +165,21 @@ export class Session extends DurableObject {
       await socket?.end(undefined);
       this.status = { ...this.status, connection: 'idle' };
     } else if (route === 'GET /self') {
-      const id = this.socket?.user?.id;
-      return Response.json(id ? { id: jidNormalizedUser(id), lid: this.socket.user.lid } : {}, {
+      const id = active?.user?.id;
+      return Response.json(id ? { id: jidNormalizedUser(id), lid: active?.user?.lid } : {}, {
         status: id ? 200 : 409,
       });
     } else if (route === 'GET /chats' || route === 'GET /contacts') {
       const table = route === 'GET /chats' ? 'chats' : 'contacts';
       return Response.json({ [table]: this.archive.search(table, params.get('q') ?? '', limit, params.get('after') ?? '') });
     } else if (route === 'GET /groups' || route === 'GET /group') {
-      if (this.status.connection !== 'open') return new Response(null, { status: 409 });
+      if (this.status.connection !== 'open' || !active) return new Response(null, { status: 409 });
       if (route === 'GET /group') {
         if (!chat?.endsWith('@g.us')) return new Response(null, { status: 400 });
-        const group = await this.socket.groupMetadata(chat);
+        const group = await active.groupMetadata(chat);
         return Response.json({ id: group.id, name: group.subject, participantCount: group.participants.length });
       }
-      const groups = Object.values(await this.socket.groupFetchAllParticipating())
+      const groups = Object.values(await active.groupFetchAllParticipating())
         .map(group => ({ id: group.id, name: group.subject, participantCount: group.participants.length }));
       this.archive.save({ chats: groups });
       const query = (params.get('q') ?? '').toLowerCase();
@@ -173,23 +193,23 @@ export class Session extends DurableObject {
         chats: this.archive.search('chats', query, limit, after),
       });
     } else if (route === 'GET /lookup') {
-      if (this.status.connection !== 'open') return new Response(null, { status: 409 });
+      if (this.status.connection !== 'open' || !active) return new Response(null, { status: 409 });
       const number = params.get('number') ?? '';
       if (!/^\+?[0-9]{6,15}$/.test(number)) return new Response(null, { status: 400 });
-      return Response.json({ matches: await this.socket.onWhatsApp(number.replace(/^\+/, '')) ?? [] });
+      return Response.json({ matches: await active.onWhatsApp(number.replace(/^\+/, '')) ?? [] });
     } else if (route === 'POST /history') {
-      if (this.status.connection !== 'open') return new Response(null, { status: 409 });
+      if (this.status.connection !== 'open' || !active) return new Response(null, { status: 409 });
       if (!chat) return new Response(null, { status: 400 });
-      const anchor = this.archive.sql.exec(
+      const anchor = this.archive.sql.exec<{ id: string; timestamp: number; fromMe: number }>(
         'SELECT id, timestamp, fromMe FROM messages WHERE chat = ? ORDER BY timestamp, id LIMIT 1', chat
       ).toArray()[0];
       if (!anchor) return Response.json({ error: 'No stored message to use as a history anchor' }, { status: 409 });
-      const requestId = await this.socket.fetchMessageHistory(limit, {
+      const requestId = await active.fetchMessageHistory(limit, {
         remoteJid: chat, id: anchor.id, fromMe: Boolean(anchor.fromMe),
       }, anchor.timestamp * 1000);
       return Response.json({ requestId }, { status: 202 });
     } else if (route === 'GET /history') {
-      const messages = this.historyResults.get(params.get('id'));
+      const messages = this.historyResults.get(params.get('id') ?? '');
       return Response.json({ received: messages !== undefined, messages: messages ?? 0 });
     } else if (route === 'GET /qr') {
       return this.qr ? new Response(this.qr) : new Response(null, { status: 404 });
@@ -200,8 +220,8 @@ export class Session extends DurableObject {
         ? this.archive.messages(chat, before, params.get('beforeId') ?? '', limit)
         : this.textMessages });
     } else if (route === 'POST /group-admin-test') {
-      if (this.status.connection !== 'open') return new Response(null, { status: 409 });
-      const socket = this.socket;
+      if (this.status.connection !== 'open' || !active) return new Response(null, { status: 409 });
+      const socket = active;
       const groups = Object.values(await socket.groupFetchAllParticipating());
       const matches = groups.filter(group => group.subject?.trim().toLowerCase() === 'weekend atti');
       if (matches.length !== 1) return Response.json({ matches: matches.length }, { status: 409 });
@@ -211,7 +231,7 @@ export class Session extends DurableObject {
       const member = original.participants.find(participant =>
         [participant.id, participant.phoneNumber, participant.lid]
           .filter(Boolean).map(jidNormalizedUser).some(id => selfIds.includes(id)));
-      const checks = { mentionedLinkedAccount: false, groupUpdateObserved: false };
+      const checks: Record<string, boolean | ChangeResult> = { mentionedLinkedAccount: false, groupUpdateObserved: false };
       if (member) {
         const display = member.phoneNumber ?? member.id;
         const sent = await socket.sendMessage(chat, {
@@ -220,25 +240,28 @@ export class Session extends DurableObject {
         });
         checks.mentionedLinkedAccount = Boolean(sent?.message?.extendedTextMessage?.contextInfo?.mentionedJid?.includes(member.id));
       }
-      const onUpdate = updates => {
+      const onUpdate = (updates: BaileysEventMap['groups.update']) => {
         if (updates.some(update => update.id === chat)) checks.groupUpdateObserved = true;
       };
       socket.ev.on('groups.update', onUpdate);
-      const testChange = async (field, temporary, update, normalize) => {
+      type ChangeResult = { changed: boolean; restored: boolean; error?: number | string; restoreError?: number | string };
+      const testChange = async <K extends keyof GroupMetadata, T>(
+        field: K, temporary: T, update: (value: T) => Promise<unknown>, normalize: (value: GroupMetadata[K]) => T,
+      ) => {
         const initial = normalize(original[field]);
-        const result = { changed: false, restored: false };
+        const result: ChangeResult = { changed: false, restored: false };
         try {
           await update(temporary);
           result.changed = normalize((await socket.groupMetadata(chat))[field]) === temporary;
         } catch (error) {
-          result.error = error.output?.statusCode ?? error.message;
+          result.error = describeError(error).code ?? describeError(error).message;
         } finally {
           try {
             const current = normalize((await socket.groupMetadata(chat))[field]);
             if (current === temporary) await update(initial);
             result.restored = normalize((await socket.groupMetadata(chat))[field]) === initial;
           } catch (error) {
-            result.restoreError = error.output?.statusCode ?? error.message;
+            result.restoreError = describeError(error).code ?? describeError(error).message;
           }
         }
         return result;
@@ -254,8 +277,8 @@ export class Session extends DurableObject {
         socket.ev.off('groups.update', onUpdate);
       }
     } else if (route === 'POST /group-test') {
-      if (this.status.connection !== 'open') return new Response(null, { status: 409 });
-      const socket = this.socket;
+      if (this.status.connection !== 'open' || !active) return new Response(null, { status: 409 });
+      const socket = active;
       const groups = Object.values(await socket.groupFetchAllParticipating());
       const matches = groups.filter(group => group.subject?.trim().toLowerCase() === 'weekend atti');
       if (matches.length !== 1) return Response.json({ matches: matches.length }, { status: 409 });
@@ -275,7 +298,7 @@ export class Session extends DurableObject {
         checks.reacted = Boolean(reaction?.key?.id);
         return Response.json(checks);
       } catch (error) {
-        return Response.json({ ...checks, error: error.message }, { status: 502 });
+        return Response.json({ ...checks, error: describeError(error).message }, { status: 502 });
       }
     } else if (route === 'POST /self-test') {
       if (this.status.connection !== 'open' || !this.socket?.user?.id) {
@@ -287,7 +310,7 @@ export class Session extends DurableObject {
         });
         return Response.json({ sent: Boolean(sent?.key.id) });
       } catch (error) {
-        return Response.json({ error: error.message, cause: error.data?.firstCause?.replace(/[0-9]{5,}/g, '[redacted]') }, { status: 500 });
+        return Response.json({ error: describeError(error).message, cause: describeError(error).cause }, { status: 500 });
       }
     } else if (route !== 'GET /status') {
       return new Response(null, { status: 404 });

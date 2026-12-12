@@ -35,3 +35,7 @@ An HTTP 202 confirms submission. The result arrives asynchronously.
 
 Run `bash smoke.sh` against the deployed demo. It reconnects using stored credentials
 and sends a self-chat test message. It prints aggregate checks only.
+
+## Local build checks
+
+Use Node 22.18 or newer. From this directory run `npm ci`, `npm run typecheck`, and `wrangler deploy --dry-run --outdir dist`. Wrangler runs the TypeScript dependency preparation script and bundles the Worker without deploying it.

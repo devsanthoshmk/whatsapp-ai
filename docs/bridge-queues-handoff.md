@@ -1,5 +1,7 @@
 # Cloudflare Queues handoff for WhatsApp events
 
+This document describes the managed Queues option. The [Phase 2 event log plan](event-log-plan.md) covers the SQLite Durable Object prototype.
+
 The bridge sends one timestamped, signed HTTP POST per subscribed Baileys event batch to its configured Worker HTTPS URL. It keeps at most eight requests in flight, with ten seconds per attempt and a 120 KiB UTF-8 envelope limit. There is no local delivery queue or replay. Events can be lost before Cloudflare accepts them, including during Worker outages, saturation, or oversized sync batches. Once Queues accepts an event, Cloudflare handles delivery to consumers.
 
 ## Worker producer

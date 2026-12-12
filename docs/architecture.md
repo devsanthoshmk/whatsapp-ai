@@ -11,14 +11,14 @@
 - Manage event subscriptions and forward subscribed events through webhooks.
 - Handle sending, editing, deleting, reactions and presence updates.
 - Persist authentication state.
-- Automatic reconnection, webhook retries and process recovery using systemd.
+- Automatic reconnection and process recovery using systemd. Signed webhooks use a single delivery attempt.
 
 ### **Cloudflare — Application Layer**
 
 - Workers for application logic and AI orchestration.
 - D1 for message history, contacts and full-text searching.
 - R2 for media storage when necessary.
-- Queues and Workflows for asynchronous processing.
+- A planned SQLite Durable Object log for asynchronous event processing and replay. See the [Phase 2 event log plan](event-log-plan.md).
 - AI inference through Gemini, Gemma or Workers AI.
 - AI tool calling, skills, context retrieval and automation.
 - Download and decrypt media directly from WhatsApp's CDN.
@@ -28,10 +28,10 @@
 ### **Data flow**
 
 ```
-WhatsApp → Google Cloud → Webhook → Worker
-                                     ↓
-                              D1 / AI / Tools
-                                     ↓
+WhatsApp → Google Cloud → Webhook Worker → Durable Object event log
+                                               ↓
+                                      D1 / AI / Tools
+                                               ↓
 WhatsApp ← Google Cloud ← API ← Worker
 ```
 

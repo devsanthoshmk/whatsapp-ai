@@ -26,4 +26,4 @@ The bridge retains its HTTP listener while WhatsApp is unavailable. It uses Bail
 - For `messages.pin`, send `duration` in seconds when pinning. Unpinning uses `pin: false`.
 - For an HD image or video, send the normal parent first and use its key in `hdParent` on the second upload. Supported media options depend on `kind`. View-once media cannot be an HD, album, or poll attachment. HD video cannot use GIF playback.
 
-See the [Cloudflare Queues handoff](bridge-queues-handoff.md) for the separate webhook intake and consumer work.
+See the [Phase 2 event log plan](event-log-plan.md) for webhook intake and consumer testing. The [Cloudflare Queues handoff](bridge-queues-handoff.md) describes the managed option.

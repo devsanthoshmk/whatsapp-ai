@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { Buffer } from 'node:buffer';
 
+type Options = { headers?: HeadersInit; origin: string; handshakeTimeout: number };
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 export default class WorkerWebSocket extends EventEmitter {
   static CONNECTING = 0;
   static OPEN = 1;
@@ -8,13 +11,14 @@ export default class WorkerWebSocket extends EventEmitter {
   static CLOSED = 3;
   readyState = WorkerWebSocket.CONNECTING;
   controller = new AbortController();
+  socket?: WebSocket;
 
-  constructor(url, { headers, origin, handshakeTimeout }) {
+  constructor(url: URL | string, { headers, origin, handshakeTimeout }: Options) {
     super();
     this.connect(url, headers, origin, handshakeTimeout);
   }
 
-  async connect(url, headers, origin, handshakeTimeout) {
+  async connect(url: URL | string, headers: Options['headers'], origin: string, handshakeTimeout: number) {
     const target = new URL(url);
     target.protocol = 'https:';
     const requestHeaders = new Headers(headers);
@@ -33,12 +37,14 @@ export default class WorkerWebSocket extends EventEmitter {
       let incoming = Promise.resolve();
       socket.addEventListener('message', ({ data }) => {
         incoming = incoming.then(async () => {
-          const bytes = typeof data?.arrayBuffer === 'function' ? await data.arrayBuffer() : data;
-          this.emit('message', Buffer.from(bytes));
-        }).catch(error => this.emit('error', new Error(`Frame conversion: ${error.message}`)));
+          const bytes = data instanceof Blob ? await data.arrayBuffer() : data;
+          if (!(bytes instanceof ArrayBuffer) && typeof bytes !== 'string') throw new Error('Unsupported frame');
+          const frame = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : Buffer.from(bytes);
+          this.emit('message', frame);
+        }).catch(error => { this.emit('error', new Error(`Frame conversion: ${message(error)}`)); });
       });
       socket.addEventListener('close', ({ code, reason }) => this.finish(code, reason));
-      socket.addEventListener('error', event => this.emit('error', new Error('Native socket: ' + (event.error?.message ?? event.message ?? 'unknown error'))));
+      socket.addEventListener('error', event => this.emit('error', new Error('Native socket: ' + ('error' in event ? message(event.error) : 'unknown error'))));
       socket.accept();
       this.readyState = WorkerWebSocket.OPEN;
       this.emit('open');
@@ -50,16 +56,17 @@ export default class WorkerWebSocket extends EventEmitter {
     }
   }
 
-  finish(code, reason) {
+  finish(code: number, reason: string) {
     this.readyState = WorkerWebSocket.CLOSED;
     this.emit('close', code, Buffer.from(reason));
   }
 
-  send(data, callback) {
+  send(data: Uint8Array, callback?: (error?: Error) => void) {
     try {
+      if (!this.socket) throw new Error('Socket is unavailable');
       this.socket.send(new Uint8Array(data));
     } catch (error) {
-      if (callback) return callback(new Error('Frame send: ' + error.message));
+      if (callback) return callback(new Error('Frame send: ' + message(error)));
       throw error;
     }
     callback?.();

@@ -16,7 +16,7 @@ const client = new URL('./node_modules/baileys/lib/Socket/Client/websocket.js', 
 const clientSource = await readFile(client, 'utf8');
 await writeFile(client, clientSource.replace(
   "from 'ws'",
-  "from '../../../../../worker-websocket.js'",
+  "from '../../../../../worker-websocket.ts'",
 ));
 
 // Workers' Buffer utf8Write can reject an omitted length at a nonzero offset.
