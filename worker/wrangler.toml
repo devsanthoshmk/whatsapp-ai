@@ -1,3 +1,6 @@
+# Phase 3 placeholder. `src/index.ts` is not in this checkout.
+# Do not deploy from this tree until worker/src exists.
+# See docs/status.md and docs/worker.md.
 name = "whatsapp-ai-worker"
 main = "src/index.ts"
 compatibility_date = "2025-04-01"

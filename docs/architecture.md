@@ -1,52 +1,63 @@
-## **Chat Assist — Architecture Notes**
+# Architecture
 
-### **Google Cloud — WhatsApp Gateway**
+**Read when:** you are new to the project or changing a phase boundary.
+**Source of truth:** this page for the target design; [`status.md`](status.md) for what is
+actually deployed.
 
-- Free `e2-micro` VM, running 24/7.
-- Region: `us-central1` (Iowa).
-- 1 GB RAM, 20 GB standard persistent disk.
-- IPv6-only external connectivity with kernel-enforced egress quotas. Verify the network tier and eligible limits before rollout.
-- Debian minimal, Node 22, Baileys, Hono and SQLite. See the [bridge guide](bridge.md) and [pricing research](bridge-research.md).
-- Maintain a persistent WhatsApp WebSocket connection.
-- Manage event subscriptions and forward subscribed events through webhooks.
-- Handle sending, editing, deleting, reactions and presence updates.
-- Persist authentication state.
-- Automatic reconnection and process recovery using systemd. Signed webhooks use a single delivery attempt.
+## Target flow
 
-### **Cloudflare — Application Layer**
-
-- Workers for application logic and AI orchestration.
-- D1 for message history, contacts and full-text searching.
-- R2 for media storage when necessary.
-- A planned SQLite Durable Object log for asynchronous event processing and replay. See the [Phase 2 event log plan](event-log-plan.md).
-- AI inference through Gemini, Gemma or Workers AI.
-- AI tool calling, skills, context retrieval and automation.
-- Download and decrypt media directly from WhatsApp's CDN.
-- Execute WhatsApp operations through authenticated Google Cloud APIs.
-- Retain the existing on-demand WhatsApp connection as an optional alternative.
-
-### **Data flow**
-
-```
-WhatsApp → Google Cloud → Webhook Worker → Durable Object event log
-                                               ↓
-                                      D1 / AI / Tools
-                                               ↓
-WhatsApp ← Google Cloud ← API ← Worker
+```text
+WhatsApp
+  ↕
+Phase 1 — E2 bridge (one Baileys socket)
+  → signed subscribed events
+  → Phase 2 — Cloudflare ingress Worker → Queue (retries, DLQ)
+  → Phase 3 — Worker / Durable Object consumer
+      → AI, tools, durable context, media
+      → bridge API for more context
+      → bridge API to send the reply
+  → WhatsApp
 ```
 
-Media retrieval:
+## Phase boundaries
 
-```
-WhatsApp CDN → Cloudflare Worker → AI / R2
-```
+| Phase | Owns | Must not do |
+| --- | --- | --- |
+| 1. Bridge (GCP E2) | WhatsApp socket, linked-device auth, event filtering, signed delivery, typed operations, pairing, recent protocol cache, mutation receipts | AI, chat archive, search, tool calls, media processing beyond bounded download |
+| 2. Queue (Cloudflare) | Signed intake, durable acceptance, retries, dead-letter, deduplication, idempotent handoff | WhatsApp actions, AI, long-term chat storage |
+| 3. Work (Cloudflare) | Agent loop, tools, context retrieval, durable history/search, media, reply composition, effect idempotency | Opening a second WhatsApp socket, running AI on the bridge, bypassing the queue |
 
-### **Reliability and security**
+Keep each phase independently deployable. A phase may call the next phase's documented
+contract; it must not import the other phase's internals.
 
-Use signed webhooks, authenticated APIs, persistent event queues, message deduplication, encrypted session storage and automatic reconnection.
+## Invariants
 
-### **Things to verify**
+- **One WhatsApp socket.** The bridge owns it. Replies use the same bridge.
+- **Durability starts at queue acceptance.** The bridge → Cloudflare hop is best effort.
+  Never describe the end-to-end path as lossless.
+- **Acknowledge after effect.** A queue consumer acknowledges only after its durable effect
+  and checkpoint exist. Redelivery is normal; effects must be idempotent.
+- **Deduplicate effects by session + WhatsApp message key**, not only by envelope ID.
+  WhatsApp can re-emit the same message under a new event ID.
+- **No secrets on the wire to the browser.** The Worker holds bridge and Access credentials.
+- **Zero cost.** No paid Cloudflare plan, paid GCP resource, external IPv4, NAT, load
+  balancer, snapshot or log sink without explicit approval.
 
-IPv6 connectivity, actual bandwidth consumption, VM resource usage and Cloudflare execution limits.
+## Data ownership
 
-**Core principle:** Google Cloud handles persistent connectivity and WhatsApp operations. Cloudflare handles intelligence, storage, searching and media processing. Keep both services independently deployable.
+| Data | Owner | Notes |
+| --- | --- | --- |
+| Linked-device credentials, Signal keys | Bridge SQLite | AES-256-GCM, never copied to Cloudflare |
+| Recent message cache | Bridge SQLite | Bounded (256 entries), for protocol lookup and short context, not an archive |
+| Mutation receipts | Bridge SQLite | Seven-day retention, prevents duplicate sends |
+| Subscribed events in flight | Cloudflare Queue | 24-hour retention on Workers Free |
+| Queue receipts | Durable Object | Deduplication by envelope ID and body digest |
+| AI settings, jobs, short memory | D1 | Phase 3 schema exists; consumer not built |
+| Chat history, search | Not implemented | Phase 3 must add D1/R2 or on-demand bridge history |
+| Media | Not implemented | Phase 3 must add R2 or direct CDN retrieval |
+
+## Current vs target
+
+The target above is not the current production path. Production still runs the old bridge
+and the old Worker, with the new queue as a metadata-only shadow. See
+[`status.md`](status.md) for the exact state and blockers.

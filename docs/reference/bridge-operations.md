@@ -1,8 +1,12 @@
-# Baileys capability reference
+# Bridge operation and event catalog
+
+**Read when:** implementing or validating one bridge operation or event shape.
+**Source of truth:** the bridge operation registry and pinned Baileys release; this page is the
+human-readable map. For the HTTP contract, see [`../bridge.md`](../bridge.md).
 
 The bridge pins the scoped npm release 7.2.1. The shipped event map, socket declarations, and implementations are the contract for this build. The typed, documented socket methods handle WhatsApp protocol details. The HTTP registry gives each capability a name, a strict input schema, and an authenticated HTTP entry point. [Baileys documentation index](https://baileys.wiki/llms.txt) · [7.2.1 npm release](https://registry.npmjs.org/@whiskeysockets%2Fbaileys/7.2.1) · [Release source](https://github.com/WhiskeySockets/Baileys/tree/ad949a85666cad3447b530e651e501f447e75486/packages/baileys/src)
 
-See the [Worker contract](bridge.md#worker-contract) for authentication, subscriptions, errors, delivery, and idempotency. An authenticated `GET /v1/operations` returns all operation names, their JSON Schema inputs, and a `mutation` boolean. Send the operation input directly as the JSON body of `POST /v1/operations/:name`. Additional properties are rejected. Some cross-field checks apply at runtime, including same-chat quote and album keys, poll counts, status audiences, and presence destinations.
+See the [Worker contract](../bridge.md#worker-contract) for authentication, subscriptions, errors, delivery, and idempotency. An authenticated `GET /v1/operations` returns all operation names, their JSON Schema inputs, and a `mutation` boolean. Send the operation input directly as the JSON body of `POST /v1/operations/:name`. Additional properties are rejected. Some cross-field checks apply at runtime, including same-chat quote and album keys, poll counts, status audiences, and presence destinations.
 
 ## Events
 
@@ -267,4 +271,4 @@ Quote, forward, message-invite acceptance, download and media refresh resolve th
 - The linked account’s WhatsApp permissions and server rollout determine what actually works. Group and channel administration require the corresponding roles, and commerce operations require applicable business account capabilities. Interactive rendering varies by client. In particular, ordinary linked-device template messages can be invisible to recipients. [Groups](https://baileys.wiki/features/groups) · [Interactive messages](https://baileys.wiki/messaging/interactive-messages)
 - Some protocol shapes and toolkit functions have no general-purpose account action. The bridge does not expose arbitrary binary nodes, custom MEX/USync queries, raw protobuf sends, internal sync/repair/Signal methods, stored credentials or explicit logout over HTTP. The pairing endpoints expose only temporary challenges during recovery.
 - Some upstream features still have no bridge wrapper. Examples include raw native-flow variants, poll voting via protocol messages, event editing/cancellation, and redistribution/import of group history bundles. A Baileys protobuf or helper appearing in source does not guarantee WhatsApp accepts the action. The registry can add typed wrappers as needed without changing request routing or subscriptions. [Baileys API reference](https://baileys.wiki/_llms/en/api-reference.txt)
-- Webhook delivery uses one bounded HTTP attempt per event. Oversized events and events arriving at the concurrency limit are dropped. See the [Cloudflare Queues handoff](bridge-queues-handoff.md) for processing and recovery.
+- Webhook delivery uses one bounded HTTP attempt per event. Oversized events and events arriving at the concurrency limit are dropped. See [`../queue.md`](../queue.md) for processing and recovery.

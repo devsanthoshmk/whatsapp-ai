@@ -10,6 +10,9 @@ queue.jsonl
 dist/
 /.rebuild-backup/
 
+# Local-only environment and access notes. Never commit.
+docs/local/
+
 # Commit placeholders only. Keep local secret files and state out of Git.
 !.env.example
 .env/

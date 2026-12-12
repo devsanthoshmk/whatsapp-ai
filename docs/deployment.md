@@ -1,132 +1,121 @@
-# Deployment inventory, access, and secrets
+# Deployment
 
-Last verified: 2026-12-11. The previous deployment pipeline is archived and scheduled for a
-rebuild; this file is the deployment material that stays in the checkout. It contains identifiers
-and access instructions only. It must never contain secret values, the billing account ID, or
-WhatsApp content. For the new bridge, use the [deployment and API guide](bridge.md).
+**Read when:** deploying, verifying or rolling back any phase.
+**Source of truth:** this page for the procedure; `docs/local/ENVIRONMENT.md` (git-ignored) for
+the actual account, IDs, paths, ports and SSH command; [`status.md`](status.md) for the current
+live state.
 
-## Inventory recorded on 2026-12-11
+No secret values, billing account IDs or WhatsApp content belong in this file.
 
-| Component | Location |
-| --- | --- |
-| GCP project | `whatsapp-ai-bridge-261210` |
-| VM | `whatsapp-baileys-vm`, zone `us-central1-a`, status `RUNNING` (checked 2026-12-11) |
-| Machine shape | `e2-micro`, Debian 12, 10 GB `pd-standard`, Premium Tier IPv6-only external, no external IPv4 |
-| VPC | network `whatsapp-ipv6-net`, subnet `whatsapp-ipv6-subnet` (`us-central1`, `IPV4_IPV6`, external IPv6, private Google access) |
-| VM internal address | `10.10.0.2`, external IPv6 `2600:1900:4000:1933:0:0:0:0` |
-| VM runtime | Node `v22.20.0`, `whatsapp-baileys.service`, `whatsapp-egress-guard.timer` both `active` |
-| VM state | service files under `/opt/whatsapp-baileys`, env at `/etc/whatsapp-baileys/env`, state under `/var/lib/whatsapp-baileys`, egress ledger under `/var/lib/whatsapp-egress` |
-| Worker | `whatsapp-ai-worker`, `https://whatsapp-ai-worker.sanpro.workers.dev` |
-| D1 | `whatsapp-ai-db`, binding `DB`, id `9e5c1282-3c8f-4429-8e31-b4e9c402c8c3` (also in `worker/wrangler.toml`) |
-| Billing kill-switch | Cloud Run function `billing-kill-switch`, `us-central1`, Gen2, `ACTIVE`; service account `billing-kill-switch-sa@whatsapp-ai-bridge-261210.iam.gserviceaccount.com` |
-| Billing | linked and enabled (checked 2026-12-11); budget `Zero-Rupee-Hard-Kill-whatsapp-ai-bridge-261210` |
+## Topology
 
-Resource use at last check: root disk 4.2 GB of 9.7 GB, RAM 478 MB of 969 MB, app egress chunk
-`3.9 MB / 16 MB` with `1.5 MB / 8 MB` of the IAP SSH reserve used. Re-check before relying on it.
-
-## SSH access
-
-The VM has no external IPv4 and no public application port. All SSH goes through Cloud IAP using
-OS Login.
-
-```bash
-~/.local/bin/gcloud compute ssh --tunnel-through-iap \
-  --project whatsapp-ai-bridge-261210 \
-  --zone us-central1-a \
-  whatsapp-baileys-vm
-```
-
-Requirements and details:
-
-- The local Google account must have `roles/iap.tunnelResourceAccessor` (IAP-Secured Tunnel User)
-  and an OS Login role on the project: `roles/compute.osLogin`, or `roles/compute.osAdminLogin`
-  for `sudo` commands.
-- The VM metadata has `enable-oslogin=TRUE`. Access follows the Google identity, not a shared user.
-- Firewall rule `whatsapp-ipv6-net-allow-iap-ssh` allows `tcp:22` only from `35.235.240.0/20`
-  (Google IAP) to instances tagged `whatsapp-bridge`.
-- The local key `~/.ssh/google_compute_engine` is registered through OS Login on first connection.
-- `gcloud` lives at `~/.local/bin/gcloud` on this machine. Authenticate with `gcloud auth login` if
-  the session has expired.
-- Plain `ssh <ip>` is not the access path: the VM has no reachable IPv4 address.
-
-Useful read-only checks after logging in:
-
-```bash
-systemctl is-active whatsapp-baileys whatsapp-egress-guard.timer
-sudo journalctl -u whatsapp-baileys -n 60 --no-pager
-sudo systemctl status whatsapp-egress-guard.service --no-pager
-sudo nft list table inet whatsapp_egress
-sudo cat /var/lib/whatsapp-egress/ledger.state
-```
-
-## Worker and Cloudflare access
-
-From `worker/`:
-
-```bash
-wrangler whoami    # confirms the account/profile that owns whatsapp-ai-db
-wrangler tail      # live invocations
-```
-
-The Cloudflare account ID and Wrangler OAuth token are local credentials, not repository content.
-Use the same Wrangler executable and profile for every remote command. The OAuth file is normally
-`~/.config/.wrangler/config/default.toml`; an account wrapper may use a different profile.
-
-## Secrets and where they live
-
-| Secret or credential | Stored where | Notes |
+| Phase | Runtime | Entry point |
 | --- | --- | --- |
-| `WEBHOOK_SECRET` | Cloudflare Worker secret; VM `/etc/whatsapp-baileys/env`; local `.env.secrets` | Must match on Worker and VM. Rotate all three together. |
-| `ADMIN_TOKEN` | Cloudflare Worker secret; local `.env.secrets` | Only needed by admin routes. |
-| `GEMINI_API_KEY` | Cloudflare Worker secret only | Enables the Gemini agent. Not in the repo and not in local `.env.secrets`. Verify with `wrangler secret list`. |
-| Cloudflare API/OAuth credentials | Local Wrangler config/profile | Never commit. |
-| Google Cloud credentials | Local `gcloud` user credentials | No service-account key is stored in the repo. |
-| GCP billing account ID | Not recorded | Needed only when re-provisioning billing; supply it at that time. |
-| Baileys linked-device session | VM `/var/lib/whatsapp-baileys/auth` | Treat as a password. Never copy into the repo or backups. |
-| Billing function env | Function environment: `GCP_PROJECT`, `MAX_ALLOWED_COST=0.01` | Set at function deploy time. |
+| 1. Bridge | GCP `e2-micro`, Debian, Node 22 | `bridge/dist/src/main.js` via systemd |
+| 2. Queue | Cloudflare Workers + Queues + receipt DO | `worker/queue-test/` |
+| 3. Work | Cloudflare Workers + D1/DO/R2 | `worker/` (source not present yet) |
 
-The local `.env.secrets` is Git-ignored by the `.env.*` rule and is a scratch copy for loading
-values into a shell. No script reads it automatically. Keep it that way; do not commit secrets,
-QR codes, or captured WhatsApp content.
+The VM has IPv6-only external connectivity and no public application port. SSH goes through
+IAP. The bridge HTTP listener binds to `127.0.0.1:8788`; Cloudflare Tunnel reaches it. Keep
+the egress guard and its ledger across releases.
 
-## Previous deployment state
+## Preconditions
 
-These paths describe the previous release. For a Phase 1 bridge installation, preserve its configured SQLite state and keys using the [bridge guide](bridge.md). Preserve the VM egress ledger across releases. The new bridge has no local webhook retry queue. See the [Phase 2 plan](event-log-plan.md) for Cloudflare-side event storage.
+- Read the local environment notes for the account, project, VM, queue, D1 and DO names.
+- Verify the billing account has free-tier capacity for the shared VM-hours, standard disk
+  and network SKU.
+- Confirm IPv6 reaches WhatsApp and Cloudflare.
+- Confirm the egress guard table, ledger, cutoff flags and reboot behavior.
+- Never enable paid images, disks, load balancers, snapshots, public IPv4/NAT or paid log
+  sinks without explicit approval.
 
-- `/var/lib/whatsapp-baileys/auth` — linked-device credentials; losing it forces a new QR pairing.
-- `/var/lib/whatsapp-baileys/assistant.sqlite` — bridge-side AI/job state.
-- `/var/lib/whatsapp-baileys/queue.jsonl` — legacy unsent webhook retry queue.
-- `/var/lib/whatsapp-egress` — monthly egress ledger and cutoff flags. Deleting it resets the
-  accounting and can overspend the free egress allowance.
-- `/etc/whatsapp-baileys/env` — runtime configuration and webhook secret.
+## Phase 1 — bridge
 
-## Where the old pipeline is archived
+Build off-VM on a compatible Linux environment to avoid spending the VM's egress budget:
 
-The implementation moved to the Git-ignored `.rebuild-backup/` on 2026-12-11:
+```sh
+cd bridge
+npm ci --omit=dev --omit=optional
+npm run build
+```
 
-| Path | Contents |
-| --- | --- |
-| `.rebuild-backup/scripts/` | `gcp-setup.sh`, `deploy-vm.sh`, `show-qr.sh`, `watch-live.sh` |
-| `.rebuild-backup/gce-baileys/` | Bridge source, tests, package files, systemd units, `egress-guard.sh` |
-| `.rebuild-backup/gcp-billing-guardrail/` | Kill-switch function source |
-| `.rebuild-backup/worker/` | Worker source, tests, sandbox, package files |
-| `.rebuild-backup/docs/` | Previous `runbook.md` and `system.md` |
-| `.rebuild-backup/README.md`, `AGENTS.md`, `assets/` | Previous project docs and icon |
-| `.rebuild-backup/.playwright-cli/` | Old local browser logs |
+Stage under `/opt/chat-assist-bridge` with root-owned files. The systemd unit in
+`bridge/systemd/chat-assist-bridge.service` expects Node at `/usr/bin/node`, nftables at
+`/usr/sbin/nft`, the existing `whatsapp-egress-guard.service`, and a system account named
+`chat-assist`.
 
-Do not run the archived scripts against the current checkout: they expect the old directory
-layout, and `deploy-vm.sh` would copy a tree without `package.json` and delete `/opt/whatsapp-baileys/src`
-on the live VM.
+1. Create the private state directory (for example `/var/lib/chat-assist-bridge`) owned by
+   the bridge user.
+2. Put dotenv-style configuration in `/etc/chat-assist-bridge/config` and the three key
+   files next to it, root-owned mode `0600`.
+3. Stage the unit, run `systemd-analyze verify`, then `systemctl daemon-reload`.
+4. Disable the previous service at cutover so it cannot start on reboot.
+5. Install the egress guard drop-in and confirm the installed guard honors its variable.
+6. Start the bridge, check `GET /v1/status`, and confirm `operator_required` or `open`.
+7. Configure the named Cloudflare Tunnel to `http://127.0.0.1:8788`, protect the hostname
+   with an Access Service Auth policy, and make the Worker send Access credentials plus the
+   bridge bearer token.
+8. Verify TLS, IPv6, Service Auth, loopback binding and bridge authentication before
+   enabling write operations.
+9. Run one approved self-chat send and one signed callback. Measure RSS and egress before
+   widening subscriptions.
 
-## Temporary Baileys Worker demo
+The bridge has no local outbox. Drain any needed legacy outbox data with the previous
+release before upgrading; the new bridge removes the old table on startup.
 
-`whatsapp-baileys-demo` is a separate Worker at
-https://whatsapp-baileys-demo.sanpro.workers.dev. Its source is in
-`demo/baileys-worker/`. It uses its own `ADMIN_TOKEN` secret, with a local copy in
-the demo's ignored `.token.local` file. The demo's SQLite Durable Object stores any
-linked-device credentials and keys. Delete the demo with `wrangler delete` from
-its directory after testing and remove its linked device from WhatsApp if paired.
+## Phase 2 — queue Worker
 
-The demo stores synced contacts, chat names, message metadata, and plain text in
-its SQLite Durable Object. See the [demo API](../demo/baileys-worker/API.md) for
-authenticated endpoints and smoke-test instructions.
+Local checks:
+
+```sh
+cd worker/queue-test
+npm ci
+npm run typecheck
+npm test
+```
+
+Prototype deployment uses `wrangler.toml`. The live shadow uses `wrangler.live.toml` and
+requires the service binding to the application Worker plus the queue and receipt DO.
+
+1. Create the event queue and dead-letter queue.
+2. Deploy the Worker with the producer, consumer and `QueueReceipts` migration.
+3. Set `WEBHOOK_SECRET` / `WEBHOOK_KEY` as Worker secrets; never commit them.
+4. Verify a signed synthetic batch returns `202` only after queue acceptance and that a
+   duplicate produces one receipt.
+5. Verify transient failures retry and persistent failures reach the DLQ.
+6. Keep the legacy `/bridge/v2/archive` route only as a rollback shadow; it is metadata-only
+   and cannot drive AI.
+7. Do not route the new bridge's `/events` to production until the full-envelope ingress and
+   a real consumer exist.
+
+## Phase 3 — application Worker
+
+Blocked in this checkout: `worker/wrangler.toml` points at `src/index.ts`, but `worker/src/`
+is absent. Do not deploy or “fix” the config by deleting the entry point.
+
+When the source exists:
+
+1. Apply D1 migrations in order; back up before `0004_purge_chat_archive.sql`.
+2. Deploy with the queue consumer and the D1/DO/R2 bindings.
+3. Set `BRIDGE_TOKEN`, Access service credentials and AI provider keys as Worker secrets.
+4. Keep the operation allowlist and per-user/chat authorization in application code.
+5. Verify one duplicate delivery produces one reply, and one `session_changed` stops work.
+
+## Rollback
+
+- Bridge: stop the new service and its ingress, remove the egress guard drop-in, reload
+  systemd, restart the previous service. Preserve both state directories and the ledger.
+- Queue: detach consumers, keep the queues for retention, and route the bridge back to the
+  previous archive URL if needed.
+- App Worker: redeploy the previous version and restore the D1 backup if a migration ran.
+- Never replay delayed commands into a later linked session.
+
+## Cost guardrails
+
+- Workers Free only; no paid plan.
+- Queues Free: 10,000 operations/day and 24-hour retention. Retries cost operations.
+- D1/DO: row reads/writes and SQLite storage are finite. Sample real batch sizes.
+- GCP: free `e2-micro` capacity, standard disk, IPv6 egress ledger and hard cutoff. Verify
+  current official pricing before any change.
+- Alerts are not a guarantee. If a configuration cannot guarantee zero cost, stop and flag
+  it.
