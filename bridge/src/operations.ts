@@ -132,7 +132,9 @@ type ImageProcessor = (input: Buffer, options: { limitInputPixels: number }) => 
   resize(width: number, height: number): { jpeg(): { toBuffer(): Promise<Buffer> } }
 }
 
-async function profileImage(base64: string) {
+let imageQueue: Promise<unknown> = Promise.resolve()
+
+async function resizeProfileImage(base64: string) {
   let sharp: ImageProcessor
   try {
     sharp = require('sharp')
@@ -146,6 +148,14 @@ async function profileImage(base64: string) {
   } catch {
     throw new InvalidImageError()
   }
+}
+
+// libvips allocations are outside the V8 heap cap. Run one image at a time so four concurrent
+// HTTP operations cannot push the cgroup past its memory limit mid-mutation.
+function profileImage(base64: string) {
+  const job = imageQueue.then(() => resizeProfileImage(base64))
+  imageQueue = job.catch(() => undefined)
+  return job
 }
 
 async function downloadMedia(socket: WASocket, store: MessageCache, key: WAMessageKey) {
@@ -322,7 +332,17 @@ export const operations = {
   'chats.label-add': change({ jid: chat, label: short }, (socket, { jid, label }) => socket.addChatLabel(jid, label)),
   'chats.label-remove': change({ jid: chat, label: short }, (socket, { jid, label }) => socket.removeChatLabel(jid, label)),
   'groups.metadata': read({ jid: group }, (socket, { jid }) => socket.groupMetadata(jid)),
-  'groups.list': read({}, socket => socket.groupFetchAllParticipating()),
+  'groups.list': read({
+    limit: z.number().int().min(1).max(200).optional(),
+    offset: z.number().int().min(0).max(10000).optional(),
+  }, async (socket, { limit, offset }) => {
+    const groups = await socket.groupFetchAllParticipating()
+    if (limit === undefined && offset === undefined) return groups
+    const keys = Object.keys(groups).sort()
+    const start = offset ?? 0
+    const end = limit === undefined ? undefined : start + limit
+    return Object.fromEntries(keys.slice(start, end).map(key => [key, groups[key]]))
+  }),
   'groups.create': change({
     subject: short, participants: z.array(user).max(32), memberShareGroupHistoryMode: historyMode.optional(),
   }, (socket, { subject, participants, memberShareGroupHistoryMode }) =>

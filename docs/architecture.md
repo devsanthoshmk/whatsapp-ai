@@ -39,7 +39,8 @@ contract; it must not import the other phase's internals.
   and checkpoint exist. Redelivery is normal; effects must be idempotent.
 - **Deduplicate effects by session + WhatsApp message key**, not only by envelope ID.
   WhatsApp can re-emit the same message under a new event ID.
-- **No secrets on the wire to the browser.** The Worker holds bridge and Access credentials.
+- **No secrets on the wire to the browser.** The Worker holds the bridge relay and bridge
+  operator credentials; the browser holds neither.
 - **Free-tier ceilings are design constraints.** Estimate against the table in
   [`AGENTS.md`](../AGENTS.md#free-tier-ceilings). At 70% of a ceiling, stop and escalate.
   Fail closed instead of overage, and never auto-upgrade.

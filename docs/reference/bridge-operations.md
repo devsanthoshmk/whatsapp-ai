@@ -145,6 +145,10 @@ Quote, forward, message-invite acceptance, download and media refresh resolve th
 | `groups.add-mode` | `groupMemberAddMode` |
 | `groups.approval-mode` | `groupJoinApprovalMode` |
 
+`groups.list` returns the full map for `{}`. Pass `limit` (1–200) and/or `offset` for a sorted
+slice. The bridge still builds the full map for every page, so pagination bounds the response
+size, not the Baileys work or the 256 KiB operation cap.
+
 ### Communities
 
 | Operation | Baileys method |

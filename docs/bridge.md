@@ -21,16 +21,20 @@ handles QR/phone-code pairing. It does **not** run AI, store chat history or sea
 - Command receipts live for seven days. An unresolved mutation stays reserved for manual
   reconciliation.
 - The HTTP API binds to `127.0.0.1:8788` by default and uses bearer authentication.
+- An optional outbound WSS link exposes read-only operations to the queue Worker without an
+  inbound port or Tunnel.
 
 Local use:
 
 ```sh
 cd bridge
-npm ci --omit=optional
+npm ci
 npm run typecheck
 npm test
 npm run build
 ```
+
+Install production dependencies on the VM with `npm ci --omit=dev` after the build.
 
 Create a private state directory and three independent 32-byte hex secrets. Set
 `STATE_KEY_FILE`, `BRIDGE_TOKEN_FILE` and `WEBHOOK_KEY_FILE`, plus `STATE_DIRECTORY`.
@@ -41,11 +45,14 @@ PORT=8788
 BRIDGE_ALLOWED_EVENTS=messages.upsert,messages.update,messages.delete,messages.reaction
 BRIDGE_EVENTS=messages.upsert
 WEBHOOK_URL=https://your-worker.workers.dev/events
+LINK_URL=wss://your-worker.workers.dev/link
 ```
 
-`BRIDGE_ALLOWED_EVENTS` is the operator scope; omitted means the bearer may select any
-catalog event. `BRIDGE_EVENTS` seeds the initial subscription set. After first start the
-encrypted database is authoritative. A fresh bridge reports `state: "operator_required"`.
+`BRIDGE_ALLOWED_EVENTS` is the operator scope. Omitted or empty denies every event; list the
+events the operator may subscribe to. `BRIDGE_EVENTS` seeds the initial subscription set. After first start the
+encrypted database is authoritative. A first start with `BRIDGE_EVENTS` outside the allowed
+set, or without `WEBHOOK_URL`, fails instead of silently widening. A fresh bridge reports
+`state: "operator_required"`.
 
 ## Worker contract
 
@@ -54,7 +61,7 @@ Send `Authorization: Bearer <BRIDGE_TOKEN>` on every request. All responses are
 
 | Endpoint | Behavior |
 | --- | --- |
-| `GET /v1/status` | `{state, sessionId, webhook}`. Connection states: `operator_required`, `pairing`, `connecting`, `open`, `close`, `closing`. `webhook` is null or `{inFlight, accepted, failed, dropped}`; counters reset with the process. |
+| `GET /v1/status` | `{state, sessionId, webhook, link}`. Connection states: `operator_required`, `pairing`, `connecting`, `open`, `close`, `closing`. `webhook` is null or `{inFlight, accepted, failed, dropped}`; counters reset with the process. `link` is null or `{connected, lastError}`. |
 | `GET /v1/operations` | Every operation with its JSON input schema and `mutation` flag. |
 | `POST /v1/operations/<name>` | Execute one operation. JSON body; additional properties rejected; runtime cross-field checks apply. |
 | `GET /v1/subscriptions` | Webhook configuration and per-event `allowed` / `subscribed` state. |
@@ -64,6 +71,10 @@ Example: `POST /v1/operations/messages.text` with
 `{"jid":"<user-or-group-jid>","text":"hello"}`. A success returns
 `{"result":{"key":{...}}}`. A void operation returns `{"result":null}`. HTTP 200 means the
 bridge completed the call; delivery receipts arrive later as events.
+
+`groups.list` accepts optional `limit` (1–200) and `offset` and returns a sorted slice of the
+group map. Without them it returns every group, which can exceed the 256 KiB response cap on a
+large account. Use `groups.metadata` for one group instead.
 
 ### Idempotency and session
 
@@ -123,6 +134,28 @@ The event catalog is exhaustive against the pinned Baileys map (34 names), inclu
 calls, labels, newsletters and connection events. The delivery shapes and operation mappings
 are in [`reference/bridge-operations.md`](reference/bridge-operations.md).
 
+## Outbound link (Worker → bridge)
+
+`LINK_URL` opens one outbound WSS connection from the bridge to the queue Worker, so the
+Worker can reach the loopback API without an inbound port, Tunnel or Access policy. The bridge
+offers the hello token as the `v1.hello.<hmac>` WebSocket subprotocol; the Worker verifies it
+before allocating any socket. It then sends
+`{"type":"hello","token":"<hmac>","sessionId":...,"state":...}` and expects `{"type":"ready"}`
+within 10 seconds. The token is HMAC-SHA-256 over `v1.hello` keyed by `WEBHOOK_KEY` (or
+`WEBHOOK_SECRET` when only that is set on the queue Worker).
+
+The relay may call `GET /v1/status` and only the read-only operations listed in
+`bridge/src/link.ts` (mirrored in `worker/queue-test/relay-protocol.ts`). Mutations, media
+download, pairing and subscription changes are not exposed. Operations carry
+`X-Bridge-Session-Id`; the relay forwards the caller's expected session unchanged, so a call
+queued before a relink fails with `409 session_changed` instead of reading the new account.
+At most four calls are pending, each times out after 20 seconds, and a response over 300 KiB
+is rejected. Reconnect backoff is 1–30 seconds; a handshake error, socket error, send failure
+or missing `ready` frame schedules another attempt. A relay outage does not stop the WhatsApp
+socket or signed webhook delivery. The tokens are static bearer values: rotate the key and
+restart both sides to revoke old holders; there is no key version in a live socket. The caller
+contract and authentication are in [`queue.md`](queue.md).
+
 ## Pairing and recovery
 
 The Worker owns the user-facing recovery page, authentication and rate limiting. The bridge
@@ -165,5 +198,7 @@ approval.
 - Recent message cache is 256 entries, not a chat archive.
 - Media download through the bridge is bounded to about 192 KiB and 15 seconds.
 - One socket; starting a pairing attempt replaces the previous connection.
-- Deployment steps are in [`deployment.md`](deployment.md). The new bridge is not deployed on
-  the VM yet; see [`status.md`](status.md).
+- The relay is read-only for now; the Phase 3 reply path needs a reviewed mutation allowlist
+  with idempotency and session checks.
+- Deployment steps are in [`deployment.md`](deployment.md); current deployed state is in
+  [`status.md`](status.md).

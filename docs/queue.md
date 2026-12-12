@@ -38,8 +38,9 @@ For the new bridge, the ingress Worker exposes `POST /events`:
 The queue message limit is **128 KB**. The bridge caps at 120 KiB, so do not add large
 parsed copies or metadata. Enqueue the raw body once, not both parsed and raw.
 
-The prototype currently accepts only `messages.upsert` with `type: "notify"` and a valid
-message key. Other events in the bridge catalog need their own validation before intake.
+The prototype currently accepts only `messages.upsert` with `type: "notify"`, a non-empty
+`messages` array and a non-empty `key.id` on every message. Other events in the bridge catalog
+need their own validation before intake.
 
 ## Consumer contract
 
@@ -64,9 +65,14 @@ The prototype consumer uses one SQLite Durable Object, `QueueReceipts`, named
 - Table `receipts(seq, event_id UNIQUE, digest, message_count)`.
 - A transaction returns `recorded`, `duplicate` or `conflict`.
 - Retains the latest 1,000 receipts.
+- Deduplication is bounded by that window: once an ID is evicted, a delayed redelivery can be
+  recorded again. Phase 3 still needs effect deduplication by session + message key.
 - A conflicting body for a retained ID retries, then dead-letters.
+- `GET /receipts/:id` reads the receipt behind the caller token for verification.
 
-This proves idempotent intake. It is **not** an event log and does not run application work.
+This proves bounded receipt deduplication at intake, not exactly-once processing: a repeat is
+still enqueued and the consumer discards it only while its receipt is retained. It is **not** an
+event log and does not run application work.
 
 ## Fault behavior (verified)
 
@@ -81,25 +87,40 @@ The local and hosted harness covered:
 | Receipt written, throw before ack | Redelivered; duplicate detected; acknowledged |
 | Mixed batch with one interrupted item | Sibling redelivered; each event still had one receipt |
 | Restart with the same local state | Receipts survived; duplicate still acknowledged |
+| Live signed `POST /events` (2026-12-13) | `202`; one receipt; repeat and re-signed duplicate still one row |
+| Live bad signature / mismatched ID / unsupported event | `401` / `400` / `400`; nothing enqueued |
 
 The harness does not exhaust Cloudflare CPU, memory or quota, and does not send WhatsApp
 messages or call AI.
 
-## Live route and current limitation
+## Live routes
 
-The deployed `chat-assist-event-queue` currently uses the legacy archive ingress
-`POST /bridge/v2/archive`:
+The deployed `chat-assist-event-queue` serves:
 
-- Verifies the legacy `X-Webhook-Timestamp` and `X-Webhook-Signature` with a five-minute
-  window and a 32 KiB cap.
-- Forwards the request to the old application Worker.
-- Only after upstream success enqueues a **metadata-only** event: deterministic ID,
-  timestamp, `messages.upsert` / `notify` and a synthetic message key.
-- The consumer writes a receipt and acknowledges.
+| Route | Purpose |
+| --- | --- |
+| `POST /events` | Full-envelope signed intake. Deployed and verified 2026-12-13. |
+| `GET /link/v1/status` | Authenticated relay to the bridge status. |
+| `POST /link/v1/operations/<name>` | Authenticated relay to the read-only operation allowlist. |
+| `GET /receipts/:id` | Authenticated receipt lookup for one event ID. |
+| `POST /bridge/v2/archive` | Legacy rollback shadow; metadata-only. |
 
-That route is a shadow of the old path. It omits chat, sender and content, so it cannot drive
-AI. The new bridge's full-envelope `/events` ingress is local-prototype only and is not
-deployed.
+`/events` accepts only `messages.upsert` / `notify`, validates the envelope and enqueues the
+exact raw bytes. The bridge's `LINK_URL` opens the WSS at `/link`; the hello token is offered as
+the `v1.hello.<hmac>` subprotocol and checked before the relay allocates a socket. Callers
+authenticate with `Authorization: Bearer HMAC-SHA-256("v1.caller", WEBHOOK_KEY ??
+WEBHOOK_SECRET)` and may only reach `GET /v1/status` plus the read-only allowlist in
+`relay-protocol.ts`. Operations must send `X-Bridge-Session-Id`; the relay forwards it
+unchanged so a stale caller gets `409 session_changed`. Missing session returns `428`. The
+relay caps four pending calls, times out at 20 seconds, rejects responses over 300 KiB and
+binds each pending call to the socket that received it. See [`bridge.md`](bridge.md) for the
+bridge side.
+
+`GET /receipts/:id` is a diagnostic route, not a public API. It returns `{id, recorded}` for
+one envelope ID and uses the same caller token.
+
+The legacy archive route still forwards to the old application Worker and enqueues a synthetic
+metadata-only event. It is a rollback shadow, not the new path.
 
 ## Limits and cost
 
@@ -110,7 +131,8 @@ A normal small delivery uses write + read + delete. Budget roughly:
 - ~3,333 small deliveries/day, or
 - ~1,666 two-block deliveries/day,
 
-before retries, dead-letter and other workloads. Keep the account on Workers Free for a
+before retries, dead-letter and other workloads. The 70% stop line is about **2,333 small
+deliveries/day** or **1,166 two-block deliveries/day**. Keep the account on Workers Free for a
 zero-cost rollout. Verify current pricing and limits at rollout.
 
 The alternative SQLite Durable Object event log (Kafka-style offsets, consumer checkpoints,
@@ -147,10 +169,9 @@ http://127.0.0.1:8798`.
 
 ## Gaps
 
-- Full `/events` ingress is not deployed.
 - Only `messages.upsert` / `notify` is accepted; no updates, reactions, deletes, history or
   receipts.
-- The live queue carries metadata only.
+- The relay allowlist is read-only; replies and other mutations are not exposed yet.
 - The consumer does no AI, tools, context, media or reply work.
 - No effect-level idempotency yet; the receipt DO deduplicates envelopes only.
 - The bridge → queue hop is lossy.

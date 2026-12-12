@@ -16,8 +16,9 @@ No secret values, billing account IDs or WhatsApp content belong in this file.
 | 3. Work | Cloudflare Workers + D1/DO/R2 | `worker/` (source not present yet) |
 
 The VM has IPv6-only external connectivity and no public application port. SSH goes through
-IAP. The bridge HTTP listener binds to `127.0.0.1:8788`; Cloudflare Tunnel reaches it. Keep
-the egress guard and its ledger across releases.
+IAP. The bridge HTTP listener binds to `127.0.0.1:8788`. The bridge reaches Cloudflare with
+outbound HTTPS for `/events` and one outbound WSS to `/link`; there is no inbound Tunnel,
+Access policy or public port. Keep the egress guard and its ledger across releases.
 
 ## Preconditions
 
@@ -31,34 +32,48 @@ the egress guard and its ledger across releases.
 
 ## Phase 1 — bridge
 
-Build off-VM on a compatible Linux environment to avoid spending the VM's egress budget:
+Build the TypeScript off-VM, then install dependencies on the VM so the native `sharp`
+binary matches x86_64 Debian:
 
 ```sh
 cd bridge
-npm ci --omit=dev --omit=optional
+npm ci
 npm run build
 ```
 
+`sharp` is required for `account.picture-update`, `channels.picture-update` and
+`business.cover-update`; do not use `--omit=optional`. Copy `dist`, `package.json` and
+`package-lock.json`, then run `npm ci --omit=dev` on the VM.
+
 Stage under `/opt/chat-assist-bridge` with root-owned files. The systemd unit in
-`bridge/systemd/chat-assist-bridge.service` expects Node at `/usr/bin/node`, nftables at
-`/usr/sbin/nft`, the existing `whatsapp-egress-guard.service`, and a system account named
-`chat-assist`.
+`bridge/systemd/chat-assist-bridge.service` expects Node at `/usr/local/bin/node` (not
+`/usr/bin/node`), nftables at `/usr/sbin/nft`, the existing `whatsapp-egress-guard.service`,
+and a system account named `chat-assist`. The unit sets
+`STATE_DIRECTORY=%S/chat-assist-bridge`; the app does not fall back to a relative directory
+under `/opt`.
 
 1. Create the private state directory (for example `/var/lib/chat-assist-bridge`) owned by
    the bridge user.
 2. Put dotenv-style configuration in `/etc/chat-assist-bridge/config` and the three key
    files next to it, root-owned mode `0600`.
 3. Stage the unit, run `systemd-analyze verify`, then `systemctl daemon-reload`.
-4. Disable the previous service at cutover so it cannot start on reboot.
-5. Install the egress guard drop-in and confirm the installed guard honors its variable.
-6. Start the bridge, check `GET /v1/status`, and confirm `operator_required` or `open`.
-7. Configure the named Cloudflare Tunnel to `http://127.0.0.1:8788`, protect the hostname
-   with an Access Service Auth policy, and make the Worker send Access credentials plus the
-   bridge bearer token.
-8. Verify TLS, IPv6, Service Auth, loopback binding and bridge authentication before
-   enabling write operations.
-9. Run one approved self-chat send and one signed callback. Measure RSS and egress before
-   widening subscriptions.
+   Install the new unit **disabled** and keep the previous service active. The new unit has
+   `Conflicts=whatsapp-baileys.service`, so starting it stops the old socket.
+4. Install the egress guard drop-in and confirm the installed guard honors its variable.
+5. Set `LINK_URL=wss://<worker>/link` in the config before first start, then
+   `systemctl enable --now chat-assist-bridge`; check `GET /v1/status` and confirm
+   `operator_required` or `open`. A later config change needs a restart.
+6. Verify `link.connected: true` and the relay caller token: `GET /link/v1/status` returns
+   the bridge status; one read-only operation with `X-Bridge-Session-Id` reaches the bridge;
+   a missing header returns `428` and a stale session returns `409`. There is no Tunnel or
+   Access policy.
+7. Pair the bridge, then run one approved self-chat send and one signed callback. Measure RSS
+   and egress before widening subscriptions.
+8. Only after the send is proven, disable the previous service
+   (`systemctl disable whatsapp-baileys`) so it cannot start on reboot. If pairing fails, run
+   the full rollback in [Cutover and rollback](#cutover-and-rollback), not just
+   `systemctl start whatsapp-baileys`: disable and stop the new unit first, then enable and
+   start the old one, so a later reboot returns to the old bridge.
 
 The bridge has no local outbox. Drain any needed legacy outbox data with the previous
 release before upgrading; the new bridge removes the old table on startup.
@@ -74,19 +89,34 @@ npm run typecheck
 npm test
 ```
 
-Prototype deployment uses `wrangler.toml`. The live shadow uses `wrangler.live.toml` and
-requires the service binding to the application Worker plus the queue and receipt DO.
+Prototype deployment uses `wrangler.toml`. The live script uses `wrangler.live.toml` and
+requires the service binding to the application Worker, the queue, `QueueReceipts` and
+`BridgeLink`.
 
 1. Create the event queue and dead-letter queue.
-2. Deploy the Worker with the producer, consumer and `QueueReceipts` migration.
-3. Set `WEBHOOK_SECRET` / `WEBHOOK_KEY` as Worker secrets; never commit them.
+2. Deploy the Worker with the producer, consumer, receipt DO and relay DO.
+3. Set the Worker secret that matches the bridge's `WEBHOOK_KEY_FILE`: use `WEBHOOK_KEY`, or
+   `WEBHOOK_SECRET` when only the legacy name is configured. If both are set, they must hold
+   different values only when the legacy archive still needs its old key; `/events` and the
+   relay always use `WEBHOOK_KEY` first. Never commit a secret.
 4. Verify a signed synthetic batch returns `202` only after queue acceptance and that a
    duplicate produces one receipt.
 5. Verify transient failures retry and persistent failures reach the DLQ.
 6. Keep the legacy `/bridge/v2/archive` route only as a rollback shadow; it is metadata-only
    and cannot drive AI.
-7. Do not route the new bridge's `/events` to production until the full-envelope ingress and
-   a real consumer exist.
+7. Verify `POST /events` (202 + receipt), `GET /link/v1/status` and one read-only relay
+   operation.
+
+The live script was deployed with declarative `exports` (`default`, `QueueReceipts`,
+`BridgeLink`) and `keep_bindings` for the secret. Cloudflare's legacy `migrations` object is
+currently rejected client-side by the MCP validator even though the API accepts it; do not
+replace the `exports` block with `migrations` without re-testing the upload path.
+
+The bridge now offers the hello token as a WebSocket subprotocol and the Worker verifies it
+before allocating a relay slot. The old Worker does not echo the subprotocol and the old bridge
+does not offer it, so the two versions cannot be mixed. A mixed pair loses the relay only;
+WhatsApp and `/events` continue. Deploy the bridge and Worker together, or accept a brief relay
+outage; roll both back together. The bridge retries a failed handshake with backoff.
 
 ## Phase 3 — application Worker
 
@@ -97,18 +127,28 @@ When the source exists:
 
 1. Apply D1 migrations in order; back up before `0004_purge_chat_archive.sql`.
 2. Deploy with the queue consumer and the D1/DO/R2 bindings.
-3. Set `BRIDGE_TOKEN`, Access service credentials and AI provider keys as Worker secrets.
+3. Set AI provider keys as Worker secrets. The Phase 3 caller uses
+   `HMAC-SHA-256("v1.caller", WEBHOOK_KEY ?? WEBHOOK_SECRET)` against the queue relay; it does
+   not hold the bridge bearer token. Do not add Access service credentials.
 4. Keep the operation allowlist and per-user/chat authorization in application code.
 5. Verify one duplicate delivery produces one reply, and one `session_changed` stops work.
 
 ## Rollback
 
-- Bridge: stop the new service and its ingress, remove the egress guard drop-in, reload
-  systemd, restart the previous service. Preserve both state directories and the ledger.
-- Queue: detach consumers, keep the queues for retention, and route the bridge back to the
-  previous archive URL if needed.
+- Bridge: `systemctl disable --now chat-assist-bridge`, remove `LINK_URL` so it cannot open
+  the relay, remove the egress guard drop-in, reload systemd, then
+  `systemctl enable --now whatsapp-baileys`. Preserve both state directories and the ledger.
+  Roll the Worker back with the bridge: the subprotocol check and the bridge's hello offer are
+  a matched pair. If a distinct `WEBHOOK_KEY` was added, the legacy archive route keeps using
+  `WEBHOOK_SECRET`, so old signing keeps working.
+- Queue: detach consumers, keep the queues for retention, redeploy the previous Worker
+  version if the relay must be withdrawn, and route the bridge back to the previous archive
+  URL if needed. The legacy route expects the v2 timestamp/signature format, not `/events`
+  headers; do not point the new bridge's `WEBHOOK_URL` at it.
 - App Worker: redeploy the previous version and restore the D1 backup if a migration ran.
 - Never replay delayed commands into a later linked session.
+- After a rollback, reboot once and confirm the intended unit, the guard and the cutoff marker
+  all come back in the expected state.
 
 ## Cost guardrails
 
@@ -139,9 +179,38 @@ Budget math:
   history to R2 or a bounded cache if it grows.
 - **Workers AI:** 10,000 neurons/day. One large answer can consume a visible share; check the
   model's neuron cost before enabling it.
-- **GCP:** 1 GB/month egress. The guard budget is 700 MiB app plus 32 MiB SSH; keep it. No
-  external IPv4, balanced disk or snapshots.
+- **GCP:** 1 GB/month egress. The installed guard enforces 700 MiB app plus 32 MiB SSH; that
+  is the hard cutoff, not the 70% line. Until the billing unit is confirmed, treat 1 GB as the
+  smaller decimal reading (668 MiB at 70%), so the app's working share is 636 MiB after the
+  SSH allowance. No external IPv4, balanced disk or snapshots.
 - **R2:** 10 GB-month; overage bills automatically, so it needs explicit approval even though
   it has a free allowance.
+
+### New bridge `/events` and relay (2026-12-13)
+
+Two scenarios, because the queue counts operations per 64 KiB block and the webhook body caps
+at 120 KiB (two blocks):
+
+| Resource | Small delivery (under 64 KiB), 500/day | Max-size delivery (120 KiB) |
+| --- | --- | --- |
+| Queue operations | ~1,500 (write + read + delete) = 15% | ~6 per delivery (2 blocks each way); 70% stop line ≈ 1,166/day |
+| Workers requests | ~500 `/events` + relay calls, <1% | same count, larger bodies |
+| GCP egress | ~1–2 MB/day, ~5% of 1 GB/month | 636 MiB app share ÷ 120 KiB ≈ 5,400 deliveries/month ≈ 180/day at the cap |
+| Durable Object | 1 hibernating `BridgeLink`, <1k requests/day | no idle duration |
+| Workers AI neurons | 0 | 0 |
+
+The binding stop lines are the 636 MiB working app egress (≈180 max-size events/day, inside
+the 700 MiB hard guard) and the queue ceiling (≈1,166 max-size or ≈2,333 small deliveries/day
+at 70%). Real WhatsApp text events are far below 64 KiB, so the small-delivery column is the
+working assumption; a media or history burst must be sized against the max-size column before
+widening subscriptions.
+
+A one-minute health poll adds 1,440 Worker requests/day. The table excludes retries: each
+retry adds a queue read and possibly another write, so keep retry storms out of the working
+budget. Receipt writes add about one DO request per accepted delivery. These are per-feature
+estimates; the account-wide ceilings are shared with the Phase 3 Worker and any other scripts.
+Measure actual payload sizes and reconnect/poll rates after the first live traffic, and re-run
+this estimate before widening the subscription set. The egress guard and the 70% rule both
+apply: stop at the lower one.
 
 If a change cannot be shown to stay inside these numbers, stop and escalate before deploying.

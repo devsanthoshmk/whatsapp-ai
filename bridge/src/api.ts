@@ -9,6 +9,7 @@ import {
 } from './operations.js'
 import { eventNames, isEventName } from './events.js'
 import type { EventName } from './events.js'
+import type { LinkStatus } from './link.js'
 import type { Store } from './store.js'
 import { encode } from './store.js'
 
@@ -31,7 +32,7 @@ export type PairingStatus = {
   qr?: string; code?: string
 }
 
-export function createApi({ token, store, socket, status, subscriptions, pairing, webhookStatus }: {
+export function createApi({ token, store, socket, status, subscriptions, pairing, webhookStatus, link }: {
   token: string
   store: Store
   socket: () => WASocket | undefined
@@ -42,6 +43,7 @@ export function createApi({ token, store, socket, status, subscriptions, pairing
     cancel(id: string): boolean
   }
   webhookStatus?: () => { inFlight: number; accepted: number; failed: number; dropped: number }
+  link?: () => LinkStatus | null
   subscriptions?: { events: Set<EventName>; allowed: ReadonlySet<EventName>; configured: boolean }
 }) {
   const app = new Hono()
@@ -54,7 +56,10 @@ export function createApi({ token, store, socket, status, subscriptions, pairing
     }
     await next()
   })
-  app.get('/v1/status', c => c.json({ state: status(), sessionId: store.sessionId() ?? null, webhook: webhookStatus?.() ?? null }))
+  app.get('/v1/status', c => c.json({
+    state: status(), sessionId: store.sessionId() ?? null, webhook: webhookStatus?.() ?? null,
+    link: link?.() ?? null,
+  }))
   app.post('/v1/pairing', bodyLimit({ maxSize: 512, onError: c => c.json({ error: 'body_too_large' }, 413) }), async c => {
     if (!/^application\/json(?:\s*;|$)/i.test(c.req.header('content-type') ?? '')) {
       return c.json({ error: 'json_required' }, 415)

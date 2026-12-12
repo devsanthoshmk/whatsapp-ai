@@ -30,7 +30,7 @@ design. If something is missing, update the owning doc or ask.
 | Phase 1 catalog | [`reference/bridge-operations.md`](reference/bridge-operations.md) | Implementing one operation | Operation names and Baileys mappings |
 | Phase 2 contract | [`queue.md`](queue.md) | Changing intake, retries or consumers | Queue ingress, retry, DLQ, receipt DO, limits |
 | Phase 3 contract | [`worker.md`](worker.md) | Building the consumer, AI or reply path | Bridge client, context, AI/tools, durability, reply |
-| Deployment | [`deployment.md`](deployment.md) | Deploying or rolling back | VM, tunnel, queue Worker, app Worker, cost guardrails |
+| Deployment | [`deployment.md`](deployment.md) | Deploying or rolling back | VM, queue Worker, app Worker, cost guardrails |
 | Local environment | `local/ENVIRONMENT.md` (git-ignored) | Before remote/access commands | Accounts, IDs, paths, ports, commands |
 | Doc maintenance | [`AGENTS.md`](AGENTS.md) | Editing docs | The doc-update rule |
 

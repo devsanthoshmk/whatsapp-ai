@@ -11,7 +11,10 @@ const envelope = {
   event: 'messages.upsert',
   receivedAt: Date.now(),
   sessionId: randomUUID(),
-  data: { type: 'notify', messages: [{ key: { id: 'one' } }, { key: { id: 'two' } }] },
+  data: { type: 'notify', messages: [
+    { key: { id: 'one', remoteJid: 'a@s.whatsapp.net' } },
+    { key: { id: 'two', remoteJid: 'b@s.whatsapp.net' } },
+  ] },
 }
 const body = JSON.stringify(envelope)
 
@@ -65,6 +68,10 @@ test('rejects tampering, stale timestamps, mismatched IDs and history without en
     [signedRequest(body, { id: randomUUID() }), 400],
     [signedRequest(JSON.stringify({ ...envelope, data: { ...envelope.data, type: 'append' } })), 400],
     [signedRequest(JSON.stringify({ ...envelope, data: { ...envelope.data, messages: [null] } })), 400],
+    [signedRequest(JSON.stringify({ ...envelope, data: { ...envelope.data, messages: [] } })), 400],
+    [signedRequest(JSON.stringify({ ...envelope, data: { ...envelope.data, messages: [{ key: {} }] } })), 400],
+    [signedRequest(JSON.stringify({ ...envelope, data: { ...envelope.data, messages: [{ key: { id: '' } }] } })), 400],
+    [signedRequest(JSON.stringify({ ...envelope, data: { ...envelope.data, messages: [{ key: { remoteJid: 'a@s.whatsapp.net' } }] } })), 400],
     [signedRequest(JSON.stringify({ ...envelope, version: 2 })), 400],
   ]
   for (const [request, status] of invalid) {

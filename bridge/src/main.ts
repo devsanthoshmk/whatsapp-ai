@@ -9,7 +9,8 @@ import pino from 'pino'
 import qrcode from 'qrcode-terminal'
 import type { PairingInput, PairingStatus } from './api.js'
 import { createApi } from './api.js'
-import { bindEvents, eventNames, isEventName } from './events.js'
+import { bindEvents, isEventName } from './events.js'
+import { createLink } from './link.js'
 import { openStore } from './store.js'
 import { createWebhook } from './webhook.js'
 
@@ -68,22 +69,28 @@ const storageKey = secret('STATE_KEY')
 const initialEvents = allowlist('BRIDGE_EVENTS', isEventName)
 const webhookUrl = process.env.WEBHOOK_URL
 const url = !pair && webhookUrl ? new URL(webhookUrl) : undefined
-const allowedEvents = process.env.BRIDGE_ALLOWED_EVENTS === undefined
-  ? eventNames
-  : allowlist('BRIDGE_ALLOWED_EVENTS', isEventName)
+const allowedEvents = allowlist('BRIDGE_ALLOWED_EVENTS', isEventName)
 if (url && (url.username || url.password || url.hash ||
     (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === '127.0.0.1')))) {
   throw new Error('Webhook requires HTTPS or the local test receiver')
 }
-const webhookSecret = url ? secret('WEBHOOK_KEY') : undefined
+const needsWebhookKey = Boolean(url || (!pair && process.env.LINK_URL))
+const webhookSecret = needsWebhookKey ? secret('WEBHOOK_KEY') : undefined
 if (new Set([token, storageKey, webhookSecret].filter(Boolean)).size !== [token, storageKey, webhookSecret].filter(Boolean).length) {
   throw new Error('Configure distinct keys')
 }
+const linkUrl = process.env.LINK_URL
+const link = !pair && linkUrl ? new URL(linkUrl) : undefined
+if (link && (link.username || link.password || link.hash ||
+    (link.protocol !== 'wss:' && !(link.protocol === 'ws:' && link.hostname === '127.0.0.1')))) {
+  throw new Error('Link requires WSS or the local test socket')
+}
+if (link && !webhookSecret) throw new Error('LINK_URL requires WEBHOOK_KEY')
 const port = Number(process.env.PORT ?? '8788')
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid PORT')
 
 process.umask(0o077)
-const directory = process.env.STATE_DIRECTORY ?? 'bridge-state.local'
+const directory = process.env.STATE_DIRECTORY || 'bridge-state.local'
 mkdirSync(directory, { recursive: true, mode: 0o700 })
 const store = openStore(join(directory, 'bridge.sqlite'), Buffer.from(storageKey, 'hex'))
 const isLinked = () => Boolean(store.auth.creds.me?.id && store.auth.creds.account)
@@ -113,6 +120,7 @@ let transition = Promise.resolve()
 let attempt: PairingStatus | undefined
 let timer: NodeJS.Timeout | undefined
 let nextPairingAt = 0
+let linkClient: ReturnType<typeof createLink> | undefined
 
 function fail(reason: string): never {
   console.error('Bridge stopped:', reason)
@@ -265,6 +273,7 @@ function connect(current: ReturnType<typeof makeWASocket>) {
 if (token) {
   const app = createApi({
     token, store, socket: () => socket, status: () => state, webhookStatus: webhook?.status,
+    link: () => linkClient?.status() ?? null,
     subscriptions: { events, allowed: url ? allowedEvents : new Set(), configured: Boolean(url) },
     pairing: {
       begin(input) {
@@ -279,7 +288,7 @@ if (token) {
         attempt = created
         timer = setTimeout(() => {
           if (created.state === 'connecting' && isLinked() && socket) {
-            finishPairing('failed')
+            finishPairing('linked')
             state = 'connecting'
           } else {
             endPairing('expired')
@@ -317,6 +326,24 @@ if (token) {
   server.maxConnections = 32
   server.maxRequestsPerSocket = 128
   server.on('error', () => fail('HTTP listener failed'))
+  if (link && webhookSecret) {
+    linkClient = createLink({
+      url: link,
+      secret: webhookSecret,
+      status: () => state,
+      sessionId: () => store.sessionId(),
+      request: async (path, init, expected) => {
+        return app.request(path, {
+          ...init,
+          headers: {
+            ...init.headers,
+            authorization: 'Bearer ' + token,
+            ...(expected ? { 'x-bridge-session-id': expected } : {}),
+          },
+        })
+      },
+    })
+  }
 }
 
 async function shutdown() {
@@ -324,13 +351,15 @@ async function shutdown() {
   stopping = true
   state = 'closing'
   clearTimeout(timer)
-  const deadline = setTimeout(() => process.exit(1), 10000).unref()
-  await transition
-  await Promise.all([
+  const deadline = setTimeout(() => process.exit(1), 20000).unref()
+  await transition.catch(() => {})
+  linkClient?.stop()
+  await Promise.allSettled([
     webhook?.stop(),
     socket?.destroy(),
     new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve()),
   ])
+  server?.closeIdleConnections()
   clearTimeout(deadline)
   store.close()
 }

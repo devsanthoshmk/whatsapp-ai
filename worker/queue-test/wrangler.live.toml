@@ -24,6 +24,14 @@ dead_letter_queue = "chat-assist-whatsapp-events-dlq"
 name = "RECEIPTS"
 class_name = "QueueReceipts"
 
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["QueueReceipts"]
+[[durable_objects.bindings]]
+name = "BRIDGE_LINK"
+class_name = "BridgeLink"
+
+[exports.QueueReceipts]
+type = "durable-object"
+storage = "sqlite"
+
+[exports.BridgeLink]
+type = "durable-object"
+storage = "sqlite"

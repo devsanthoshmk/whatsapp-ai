@@ -51,10 +51,16 @@ you need per-chat ordering, leases or a retained event log.
 
 The Worker calls the bridge; the browser never does.
 
-- `Authorization: Bearer <BRIDGE_TOKEN>` plus Cloudflare Access service credentials when the
-  Tunnel is protected.
-- Discover operations with `GET /v1/operations`; keep an explicit allowlist of operations
-  the application may use. Do not build an unrestricted proxy.
+- Use the queue Worker's relay routes (`GET /link/v1/status`, `POST
+  /link/v1/operations/<name>`) with `Authorization: Bearer HMAC-SHA-256("v1.caller",
+  WEBHOOK_KEY ?? WEBHOOK_SECRET)`. This caller token is a bearer credential, not the bridge
+  operator token; keep it inside the Phase 3 Worker and never in the browser. The current
+  deployment derives it from the webhook key, so rotating that key also rotates relay access;
+  a separate caller key is the next hardening step.
+- The relay is currently read-only. Replies and other mutations need a reviewed allowlist with
+  idempotency and session checks before Phase 3 can send through it.
+- Keep an explicit operation allowlist; do not build an unrestricted proxy. The catalog is in
+  [`reference/bridge-operations.md`](reference/bridge-operations.md).
 - Send `X-Bridge-Session-Id` on every operation. Bind queued work to the session captured
   when the work was created.
 - Send a stable `Idempotency-Key` for every mutation; reuse it only with an identical body.
@@ -107,16 +113,8 @@ The bridge is a gateway, not an archive.
 
 ## Current state
 
-- `worker/wrangler.toml` points at `src/index.ts`, but `worker/src/` is absent. Phase 3 cannot
-  be built or deployed from this checkout.
-- The previous implementation was deleted from the tree in commit `e906a88`; it is in git
-  history and still deployed as `whatsapp-ai-worker`.
-- That old engine uses the pull-job flow (`/bridge/v2/jobs/prepare`, `/run`, `/status`) and
-  receives a live chat snapshot in the job payload. It does not consume the queue and does
-  not call the new bridge's `/v1/operations`.
-- The deployed Worker is idle: AI enabled, but no recent ingest or AI usage.
-- No queue consumer, bridge client, durable chat history or reply path exists in the new
-  architecture.
+Phase 3 source is absent from this checkout, so the contract below is not implemented. See
+[`status.md`](status.md) for what is deployed and which parts are missing.
 
 ## Acceptance tests
 

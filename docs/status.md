@@ -8,33 +8,41 @@
 
 ## Headline
 
-The bridge and queue plumbing are built and tested. The Worker/Durable Object consumer that
-does the actual work — AI, tools, context retrieval and reply through the bridge — is not in
-this checkout. The end-to-end target is roughly **half built**.
+The new bridge is **linked and `open`** on the VM and is now the only WhatsApp socket; the old
+service is disabled. The queue Worker serves the signed `/events` ingress and a session-bound
+read-only WebSocket relay that has executed real operations against the linked account. No
+live incoming event has been observed yet, and the Phase 3 consumer is still missing. The
+end-to-end target is roughly **half built**.
 
 ## Phase scorecard
 
 | Phase | Built | Live | Main gap |
 | --- | --- | --- | --- |
-| 1. Bridge | ~90% | ~55% | New bridge not installed on the VM; WhatsApp relink pending |
-| 2. Queue | ~60% | ~25% | New `/events` ingress not deployed; consumer only writes receipts |
-| 3. Work | ~10–15% | ~10% | No queue consumer, no bridge client, no AI/reply path |
+| 1. Bridge | ~95% | ~90% | Linked and serving; live incoming event not observed yet |
+| 2. Queue | ~70% | ~60% | `/events` and relay deployed; consumer only writes receipts |
+| 3. Work | ~10–15% | ~10% | No queue consumer, AI loop or reply path |
 
 ## Production path today
 
 ```text
 WhatsApp
   ↕
-VM: old whatsapp-baileys.service (still active)
-  → POST /bridge/v2/archive
-  → chat-assist-event-queue (deployed)
-      ├─ forwards the archive request to whatsapp-ai-worker
-      └─ enqueues metadata-only events → receipt Durable Object
+VM: chat-assist-bridge.service (active, linked, state open)
+  → outbound WSS /link → BridgeLink relay
+  → GET /link/v1/status and read-only operations through the relay
+  → signed POST /events (messages.upsert subscribed)
+
+VM: whatsapp-baileys.service (installed, disabled, inactive; rollback only)
+  → POST /bridge/v2/archive (legacy path, not used)
+
+chat-assist-event-queue
+  ├─ /events → queue → receipt Durable Object
+  └─ /bridge/v2/archive → whatsapp-ai-worker (legacy shadow)
 ```
 
-The new bridge (`bridge/`) is not running on the VM. The queue is a shadow of the old archive
-path, not the main event path. No production event currently flows through
-queue → AI → bridge → WhatsApp.
+The new bridge is the only socket. `messages.upsert` is subscribed, but delivery remains best
+effort and the `notify` filter can skip or coalesce events, so no incoming event is guaranteed
+to arrive; none has been observed since linking.
 
 ## What exists
 
@@ -50,13 +58,25 @@ queue → AI → bridge → WhatsApp.
 - 149 typed operations with idempotency and session checks.
 - QR/phone-code pairing and relink.
 - Bounded media download through the bridge.
+- Outbound WSS relay with a read-only allowlist, hello-token admission, four pending calls,
+  a 20-second call timeout, a 300 KiB response cap and 1–30-second reconnect backoff.
+- `sharp` installed on the VM; the three image operations are available.
 
 Verified on 2026-12-13:
 
 ```text
 npm --prefix bridge run typecheck   pass
-npm --prefix bridge test            9/9 pass
+npm --prefix bridge test            13/13 pass
 ```
+
+Live on the VM: `chat-assist-bridge.service` is enabled, active, linked and `open`;
+`link.connected: true`; RSS ~75 MiB, with no restarts. On 2026-12-13 the phone-code pairing succeeded on the
+first attempt, one self-chat (loopback) text send returned `200`, and the relay executed
+`account.privacy` with `200`. This is loopback evidence, not a remote-recipient send.
+`groups.list` without a slice returns `502 response_too_large` for this account; the operation
+now accepts `limit`/`offset`. After the relay update, the bridge reconnected on its own and the
+relay rejected missing and stale sessions (`428`/`409`). The old `whatsapp-baileys.service` is
+disabled and inactive.
 
 A real-account local test on 2026-12-12 covered incoming text, reply, edit, delete, reaction
 add/remove, a bio change and signed callbacks. Two callbacks dropped during initial
@@ -68,16 +88,30 @@ connection and none during controlled tests. View-once download was not establis
   event-ID match and a 120 KiB streaming cap.
 - Producer waits for queue acceptance before returning `202`.
 - Consumer with three retries, dead-letter queue and a SQLite Durable Object receipt table.
+- Read-only relay (`/link`) to the bridge with hello-token admission before socket allocation
+  and a caller session bound to every operation; plus an authenticated receipt lookup.
 - Hosted smoke passed nine scenarios: auth, duplicate, transient `429/500/503/504/507`,
   persistent `400/507`, and interruption after a durable receipt but before acknowledgment.
-- Deployed: `chat-assist-event-queue`, `chat-assist-whatsapp-events`,
-  `chat-assist-whatsapp-events-dlq`.
 
 Verified on 2026-12-13:
 
 ```text
 npm --prefix worker/queue-test run typecheck   pass
-npm --prefix worker/queue-test test            9/9 pass
+npm --prefix worker/queue-test test            12/12 pass
+```
+
+Live proof on 2026-12-13:
+
+```text
+signed POST /events             202; receipt recorded after the consumer (not synchronously)
+repeat + re-signed duplicate    202, one receipt row
+bad signature / ID / event      401 / 400 / 400
+GET /link/v1/status             200, state open, link.connected true
+anonymous relay call            401
+non-allowlisted operation       403
+operation without session       428
+operation with stale session    409
+operation with current session  200 (account.privacy)
 ```
 
 ### Phase 3 — work
@@ -90,45 +124,45 @@ npm --prefix worker/queue-test test            9/9 pass
 - The deployed Worker reports AI enabled, but its stored connection state is from
   2026-12-10 and its last daily counters show no ingested events and no AI usage. It is
   idle.
+- The queue Worker exposes a read-only relay; there is still no Phase 3 consumer, AI loop,
+  durable history or reply path. (The receipt consumer is Phase 2.)
 
 ## Live resources
 
 | Resource | Name | State |
 | --- | --- | --- |
-| GCP VM | `whatsapp-baileys-vm`, `us-central1-a` | RUNNING; old service active; new bridge path absent |
+| GCP VM | `whatsapp-baileys-vm`, `us-central1-a` | RUNNING; new bridge active and linked; old service disabled |
 | Cloudflare Worker | `whatsapp-ai-worker` | Deployed; old AI engine; idle |
-| Cloudflare Worker | `chat-assist-event-queue` | Deployed; legacy archive ingress + receipt consumer |
+| Cloudflare Worker | `chat-assist-event-queue` | Deployed; `/events`, `/link`, `/receipts`, legacy archive, receipt consumer |
 | Queue | `chat-assist-whatsapp-events` | 24 h retention, batch 5, 3 retries |
 | Dead-letter | `chat-assist-whatsapp-events-dlq` | No consumer |
 | D1 | `whatsapp-ai-db` | Schema present; chat archive disabled/purged |
 | Durable Object | `chat-assist-event-queue_QueueReceipts` | Receipts only |
+| Durable Object | `chat-assist-event-queue_BridgeLink` | Hibernating relay for one bridge socket |
 
 Exact account IDs, queue IDs, paths and commands are in the git-ignored
 `docs/local/ENVIRONMENT.md`.
 
 ## Blockers
 
-1. **WhatsApp link.** The 2026-12-12 cutover ended with `401 loggedOut`. Relink is pending;
-   verify before relying on the old service.
-2. **Bridge cutover.** The new bridge is not installed on the VM. The old service is still
-   the production path.
-3. **Queue ingress.** The deployed Worker accepts only `/bridge/v2/archive`; the new
-   bridge's `/events` route is a local prototype.
-4. **No consumer.** The queue consumer writes receipts only. No AI, tools, context or reply.
-5. **No app source.** Phase 3 cannot be built or deployed from this checkout.
-6. **No durable context.** D1 has no chat archive; the bridge caches only 256 recent
+1. **No live inbound event yet.** The bridge is linked and `messages.upsert` is subscribed,
+   but no incoming message has produced a signed `/events` delivery; the receipt table still
+   holds only synthetic test rows.
+2. **No Phase 3 consumer.** The queue consumer writes receipts only. No AI, tools, context or
+   reply.
+3. **Read-only relay.** Replies and other mutations are not exposed. Phase 3 needs a reviewed
+   mutation allowlist with idempotency and session checks.
+4. **No app source.** Phase 3 cannot be built or deployed from this checkout.
+5. **No durable context.** D1 has no chat archive; the bridge caches only 256 recent
    messages. Long-context answers are not possible yet.
-7. **Lossy hop.** The bridge can drop events before the queue accepts them. Retries start
+6. **Lossy hop.** The bridge can drop events before the queue accepts them. Retries start
    after acceptance.
 
 ## Next steps
 
-1. Relink WhatsApp; keep the old service and egress ledger intact.
-2. Install the new bridge on the VM behind the Tunnel and Access policy; verify status, one
-   self-chat send and one signed callback.
-3. Deploy the new `/events` ingress for full envelopes and the required event names.
-4. Build the Phase 3 consumer, bridge client and reply path.
-5. Add durable history/search and media retrieval before expecting useful long-context
+1. Observe one real incoming message and confirm the webhook counter and a new receipt row.
+2. Add the Phase 3 consumer, the mutation allowlist and the reply path.
+3. Add durable history/search and media retrieval before expecting useful long-context
    answers.
-6. Re-run the queue smoke test with the queue as the only path, then remove the legacy
-   shadow route.
+4. Re-run the queue smoke test with the queue as the only path, then remove the legacy
+   shadow route and delete the old bridge's auth state.

@@ -22,8 +22,9 @@ export function parseLiveUpsert(raw: QueueBytes): LiveUpsert | undefined {
       typeof envelope.receivedAt !== 'number' || !Number.isSafeInteger(envelope.receivedAt) ||
       (envelope.sessionId !== undefined && typeof envelope.sessionId !== 'string') ||
       !isRecord(envelope.data) || envelope.data.type !== 'notify' ||
-      !Array.isArray(envelope.data.messages) ||
-      !envelope.data.messages.every(message => isRecord(message) && isRecord(message.key))) {
+      !Array.isArray(envelope.data.messages) || envelope.data.messages.length === 0 ||
+      !envelope.data.messages.every(message => isRecord(message) && isRecord(message.key) &&
+        typeof message.key.id === 'string' && message.key.id.length > 0)) {
       return
     }
     return { id: envelope.id, messageCount: envelope.data.messages.length }
