@@ -2,7 +2,9 @@
 
 Sources checked 2026-12-11. [Deployment inventory](deployment.md) records the existing Iowa e2-micro, 10 GB standard disk, external IPv6, egress guard and billing kill switch. A read-only Compute Engine check confirmed the running e2-micro, 10 GB pd-standard boot disk, Premium Tier external IPv6, and no external IPv4. Live connectivity, billing SKU eligibility, allowance remaining, and guard behavior are unverified.
 
-## Baileys 7.2.0 production configuration
+The 7.2.0 notes below describe the initial bridge review. For the implementation pinned to 7.2.1, see [the Worker contract](bridge.md) and [capability reference](bridge-capabilities.md).
+
+## Initial Baileys 7.2.0 production configuration
 
 - Keep the existing exact dependency and lockfile. The scoped package and the upstream-documented `baileys` package both publish 7.2.0 from `a21a6e4` and require Node 20+. The inventory's Node 22 meets that requirement. Import from the package already pinned by the bridge. [Tagged release](https://github.com/WhiskeySockets/Baileys/releases/tag/v7.2.0), [scoped registry record](https://registry.npmjs.org/@whiskeysockets%2Fbaileys/7.2.0), [unscoped registry record](https://registry.npmjs.org/baileys/7.2.0)
 - Run one socket owner per auth state. Save every `creds.update` and persist Signal key writes transactionally in a restricted local store. Include the new `message-secret` key type and `listIds` for chat-clear cleanup. Preserve LID mappings and both PN and LID identifiers in event payloads where provided. For migration, verify a round trip against offline fixtures before replacing existing auth storage. [Session management](https://baileys.wiki/authentication/session-management), [7.2.0 migration](https://baileys.wiki/migration/v7-2-0), [Socket config](https://baileys.wiki/concepts/socket-config)
@@ -47,5 +49,5 @@ The VM-to-Worker webhook is a separate outbound HTTPS request. Sign timestamp, d
 ## Implementation sequence for review
 
 1. Verify the recorded topology and billing assumptions during an authorized read-only check. Resolve the IPv6 SKU, destination eligibility, account headroom and existing guard behavior before selecting a production ingress.
-2. Agree on the initial event and operation allowlists. Exercise auth persistence, batched events, identity mapping, retries, end-to-end deduplication and ambiguous sends with local fixtures before touching a linked device.
+2. Choose the initial event subscriptions and authorize end-user operations in the Worker. Exercise auth persistence, batched events, identity mapping, retries, end-to-end deduplication and ambiguous sends with local fixtures before touching a linked device.
 3. Validate crash-safe resource and packet limits offline. Then validate the selected ingress and signed webhook path with synthetic payloads before any linked-device rollout.

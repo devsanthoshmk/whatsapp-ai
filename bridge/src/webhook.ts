@@ -1,44 +1,65 @@
-import type { Store } from './store.js'
-import { createHmac } from 'node:crypto'
-import { setTimeout as delay } from 'node:timers/promises'
+import { createHmac, randomUUID } from 'node:crypto'
+import { encode } from './store.js'
 
 export function signature(secret: string, timestamp: string, id: string, body: string) {
   return createHmac('sha256', secret).update(`v1.${timestamp}.${id}.${body}`).digest('hex')
 }
 
-export async function deliverEvents(store: Store, url: URL | string, secret: string, signal: AbortSignal, fetcher = fetch, untilEmpty = false) {
-  while (!signal.aborted) {
-    const event = store.nextEvent()
-    if (!event) {
-      if (untilEmpty && !store.pending()) return
-      await delay(1000, undefined, { signal })
-      continue
-    }
+export function createWebhook(url: URL, secret: string, fetcher = fetch) {
+  const controller = new AbortController()
+  const active = new Set<Promise<void>>()
+  let accepted = 0
+  let failed = 0
+  let dropped = 0
+
+  async function send(id: string, body: string) {
     const timestamp = String(Math.floor(Date.now() / 1000))
-    let accepted = false
     try {
       const response = await fetcher(url, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
         headers: {
           'content-type': 'application/json',
           'x-bridge-timestamp': timestamp,
-          'x-bridge-event-id': event.id,
-          'x-bridge-signature': signature(secret, timestamp, event.id, event.body),
+          'x-bridge-event-id': id,
+          'x-bridge-signature': signature(secret, timestamp, id, body),
         },
-        body: event.body,
+        body,
       })
-      accepted = response.ok
-      await response.body?.cancel()
+      if (response.ok) accepted++
+      else failed++
+      await response.body?.cancel().catch(() => {})
     } catch {
-      if (signal.aborted) return
+      failed++
     }
-    if (accepted) store.acknowledge(event.id)
-    else {
-      const attempts = event.attempts + 1
-      const wait = Math.min(300000, 1000 * 2 ** Math.min(attempts, 9))
-      store.retryEvent(event.id, attempts, Date.now() + wait + Math.floor(Math.random() * 1000))
-    }
+  }
+
+  return {
+    publish(event: string, data: unknown, sessionId?: string) {
+      if (controller.signal.aborted || active.size >= 8) {
+        dropped++
+        return
+      }
+      const id = randomUUID()
+      let body: string
+      try {
+        body = encode({ version: 1, id, event, receivedAt: Date.now(), sessionId, data })
+      } catch {
+        dropped++
+        return
+      }
+      if (Buffer.byteLength(body) > 120 * 1024) {
+        dropped++
+        return
+      }
+      const delivery = send(id, body).finally(() => { active.delete(delivery) })
+      active.add(delivery)
+    },
+    status: () => ({ inFlight: active.size, accepted, failed, dropped }),
+    async stop() {
+      controller.abort()
+      await Promise.all(active)
+    },
   }
 }

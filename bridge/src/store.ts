@@ -24,10 +24,6 @@ export function openStore(path: string, secret: Buffer) {
     CREATE TABLE IF NOT EXISTS recent (
       id TEXT PRIMARY KEY, at INTEGER NOT NULL, value BLOB NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS outbox (
-      sequence INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, value BLOB NOT NULL,
-      next INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0
-    );
     CREATE TABLE IF NOT EXISTS commands (
       id TEXT PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL, value BLOB
     );
@@ -58,7 +54,34 @@ export function openStore(path: string, secret: Buffer) {
     return kind === 'app-state-sync-key' ? proto.Message.AppStateSyncKeyData.fromObject(value) : value
   }
   const put = (kind: string, id: string, value: unknown) => write.run(kind, id, seal(label(kind, id), encode(value)))
-  const creds: AuthenticationState['creds'] = get('', 'credentials') ?? initAuthCreds()
+  let creds: AuthenticationState['creds']
+  let sessionId: string | undefined
+  try {
+    const keyCheck = get('bridge', 'key-check')
+    const storedCreds = get('', 'credentials')
+    sessionId = get('bridge', 'session')
+    const subscriptions = get('bridge', 'subscriptions')
+    if (keyCheck === undefined) {
+      // Older databases may have only Signal keys or command receipts.
+      if (!storedCreds && !sessionId && !subscriptions) {
+        const record = db.prepare('SELECT kind, id FROM records LIMIT 1').get()
+        const recent = db.prepare('SELECT id, value FROM recent LIMIT 1').get()
+        const command = db.prepare('SELECT id, value FROM commands WHERE value IS NOT NULL LIMIT 1').get()
+        if (typeof record?.kind === 'string' && typeof record.id === 'string') get(record.kind, record.id)
+        else if (typeof recent?.id === 'string' && recent.value instanceof Uint8Array) unseal('recent:' + recent.id, recent.value)
+        else if (typeof command?.id === 'string' && command.value instanceof Uint8Array) unseal('command:' + command.id, command.value)
+        else if (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'outbox'").get()) {
+          const event = db.prepare('SELECT id, value FROM outbox LIMIT 1').get()
+          if (typeof event?.id === 'string' && event.value instanceof Uint8Array) unseal('event:' + event.id, event.value)
+        }
+      }
+      put('bridge', 'key-check', true)
+    }
+    creds = storedCreds ?? initAuthCreds()
+  } catch (cause) {
+    db.close()
+    throw new Error('Unable to open encrypted bridge state. Check STATE_KEY and the state directory.', { cause })
+  }
   const recentRead = db.prepare('SELECT value FROM recent WHERE id = ?')
   const recentWrite = db.prepare('INSERT OR REPLACE INTO recent VALUES (?, ?, ?)')
   const recentTrim = db.prepare('DELETE FROM recent WHERE id IN (SELECT id FROM recent ORDER BY at DESC LIMIT -1 OFFSET 256)')
@@ -69,13 +92,20 @@ export function openStore(path: string, secret: Buffer) {
           jidNormalizedUser(remote), key.id, Boolean(key.fromMe), jidNormalizedUser(participant ?? undefined),
         ]))),
   )
-  const queueSize = db.prepare('SELECT COUNT(*) AS count FROM outbox')
-  const enqueue = db.prepare('INSERT INTO outbox(id, value) VALUES (?, ?)')
+
+
+  const pruneCommands = db.prepare('DELETE FROM commands WHERE value IS NOT NULL AND at < ?')
 
   return {
     close: () => db.close(),
+    removeLegacyOutbox() {
+      if (!db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'outbox'").get()) return 0
+      const removed = Number(db.prepare('SELECT COUNT(*) AS count FROM outbox').get()?.count)
+      db.exec('DROP TABLE outbox')
+      return removed
+    },
     auth: {
-      creds,
+      get creds() { return creds },
       keys: {
         async get<T extends keyof SignalDataTypeMap>(type: T, keys: string[]) {
           return Object.fromEntries(keys.map(id => [id, get(type, id)])) as Record<string, SignalDataTypeMap[T]>
@@ -100,7 +130,26 @@ export function openStore(path: string, secret: Buffer) {
         },
       } satisfies SignalKeyStore,
     },
-    saveCreds: () => put('', 'credentials', creds),
+    getSubscriptions: () => get('bridge', 'subscriptions') as string[] | undefined,
+    saveSubscriptions: (events: readonly string[]) => put('bridge', 'subscriptions', events),
+    sessionId: () => sessionId,
+    resetAuth() {
+      const next = initAuthCreds()
+      const id = randomUUID()
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        db.exec("DELETE FROM records WHERE kind <> 'bridge'; DELETE FROM recent;")
+        put('', 'credentials', next)
+        put('bridge', 'session', id)
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
+      creds = next
+      sessionId = id
+    },
+    saveCreds: () => put('', 'credentials', { ...creds, pairingCode: undefined }),
     remember({ key, message }: WAMessage) {
       if (!key?.id || !key.remoteJid || !message) return
       const data = encode(message)
@@ -116,26 +165,6 @@ export function openStore(path: string, secret: Buffer) {
         if (row?.value instanceof Uint8Array) return JSON.parse(unseal('recent:' + id, row.value), BufferJSON.reviver)
       }
     },
-    enqueue(event: string, data: unknown) {
-      const id = randomUUID()
-      const value = encode({ version: 1, id, event, receivedAt: Date.now(), data })
-      if (Buffer.byteLength(value) > 262144 || Number(queueSize.get()?.count) >= 256) {
-        throw new Error('Webhook outbox limit reached')
-      }
-      enqueue.run(id, seal('event:' + id, value))
-    },
-    nextEvent() {
-      const row = db.prepare('SELECT * FROM outbox ORDER BY sequence LIMIT 1').get()
-      if (typeof row?.next === 'number' && row.next <= Date.now() &&
-          typeof row.id === 'string' && typeof row.attempts === 'number' && row.value instanceof Uint8Array) {
-        return { id: row.id, attempts: row.attempts, body: unseal('event:' + row.id, row.value) }
-      }
-    },
-    retryEvent(id: string, attempts: number, next: number) {
-      db.prepare('UPDATE outbox SET attempts = ?, next = ? WHERE id = ?').run(attempts, next, id)
-    },
-    acknowledge: (id: string) => db.prepare('DELETE FROM outbox WHERE id = ?').run(id),
-    pending: () => Number(queueSize.get()?.count),
     reserve(id: string, hash: string, ready = true): Reservation {
       const row = db.prepare('SELECT hash, value FROM commands WHERE id = ?').get(id)
       if (row) {
@@ -144,7 +173,7 @@ export function openStore(path: string, secret: Buffer) {
         return { state: 'done', body: unseal('command:' + id, row.value) }
       }
       if (!ready) return { state: 'offline' }
-      db.prepare('DELETE FROM commands WHERE value IS NOT NULL AND at < ?').run(Date.now() - 7 * 86400000)
+      pruneCommands.run(Date.now() - 7 * 86400000)
       if (Number(db.prepare('SELECT COUNT(*) AS count FROM commands').get()?.count) >= 4096) return { state: 'full' }
       db.prepare('INSERT INTO commands VALUES (?, ?, ?, NULL)').run(id, hash, Date.now())
       return { state: 'new' }
@@ -153,7 +182,7 @@ export function openStore(path: string, secret: Buffer) {
       db.prepare('DELETE FROM commands WHERE id = ? AND value IS NULL').run(id)
     },
     complete(id: string, body: string) {
-      db.prepare('UPDATE commands SET value = ? WHERE id = ?').run(seal('command:' + id, body), id)
+      db.prepare('UPDATE commands SET value = ?, at = ? WHERE id = ?').run(seal('command:' + id, body), Date.now(), id)
     },
   }
 }

@@ -1,8 +1,9 @@
 import type { BaileysEventMap, WASocket } from '@whiskeysockets/baileys'
 import type { Store } from './store.js'
 
-// Public event names from the pinned Baileys event map. Session events stay local.
-export const eventNames = new Set<keyof BaileysEventMap>([
+// Keep the subscription catalog exhaustive against the pinned Baileys event map.
+const names = [
+  'connection.update', 'creds.update',
   'messages.upsert', 'messages.update', 'messages.delete', 'messages.reaction',
   'messages.media-update', 'message-receipt.update', 'message-capping.update',
   'messaging-history.set', 'messaging-history.status',
@@ -12,11 +13,21 @@ export const eventNames = new Set<keyof BaileysEventMap>([
   'group.member-tag.update', 'blocklist.set', 'blocklist.update', 'call',
   'labels.edit', 'labels.association', 'newsletter.reaction', 'newsletter.view',
   'newsletter-participants.update', 'newsletter-settings.update', 'settings.update',
-])
+] as const satisfies readonly (keyof BaileysEventMap)[]
+export type EventName = typeof names[number]
+export const eventNames: ReadonlySet<EventName> = new Set(names)
+type MissingEvents = Exclude<keyof BaileysEventMap, EventName>
+export const isEventName = (name: string): name is EventName =>
+  eventNames.has(name as EventName)
+
+// The constraint makes a new upstream event a type-check failure.
+type Exhaustive<T extends never> = T
+export type EventCatalogCheck = Exhaustive<MissingEvents>
 
 export function bindEvents(socket: WASocket, store: Store, subscribed: ReadonlySet<string>,
-  fail: (reason: string) => void, liveOnly = false) {
+  publish: (event: string, data: unknown) => void, fail: (reason: string) => void, liveOnly = false, isCurrent = () => true) {
   socket.ev.process(events => {
+    if (!isCurrent()) return
     try {
       const upsert = events['messages.upsert']
       if (upsert && (!liveOnly || upsert.type === 'notify')) {
@@ -25,21 +36,27 @@ export function bindEvents(socket: WASocket, store: Store, subscribed: ReadonlyS
       for (const message of events['messaging-history.set']?.messages ?? []) store.remember(message)
       for (const [event, data] of Object.entries(events)) {
         if (!subscribed.has(event)) continue
-        if (event === 'messages.upsert') {
-          if (!upsert) continue
-          const { messages, type, requestId } = upsert
-          if (liveOnly && type !== 'notify') continue
-          for (const message of messages) store.enqueue(event, { messages: [message], type, requestId })
-        } else if (event === 'messaging-history.set') {
-          const history = events['messaging-history.set']
-          if (!history) continue
-          const { messages, contacts, chats, lidPnMappings, pastParticipants, ...sync } = history
-          for (const [kind, records] of Object.entries({ messages, contacts, chats, lidPnMappings, pastParticipants })) {
-            for (const record of records ?? []) store.enqueue(event, { ...sync, [kind]: [record] })
-          }
-          store.enqueue(event, sync)
+        if (event === 'messages.upsert' && liveOnly && upsert?.type !== 'notify') continue
+        if (event === 'creds.update') {
+          publish(event, { updated: true })
+        } else if (event === 'connection.update') {
+          const update = events['connection.update']
+          const disconnect = update?.lastDisconnect
+          const error = disconnect?.error
+          publish(event, {
+            connection: update?.connection,
+            isNewLogin: update?.isNewLogin,
+            isOnline: update?.isOnline,
+            receivedPendingNotifications: update?.receivedPendingNotifications,
+            reachoutTimeLock: update?.reachoutTimeLock,
+            lastDisconnect: disconnect && {
+              date: disconnect.date,
+              initiatedBy: disconnect.initiatedBy,
+              statusCode: error && 'output' in error ? error.output.statusCode : undefined,
+            },
+          })
         } else {
-          store.enqueue(event, data)
+          publish(event, data)
         }
       }
     } catch (error) {
@@ -47,6 +64,3 @@ export function bindEvents(socket: WASocket, store: Store, subscribed: ReadonlyS
     }
   })
 }
-
-export const isEventName = (name: string): name is keyof BaileysEventMap =>
-  eventNames.has(name as keyof BaileysEventMap)

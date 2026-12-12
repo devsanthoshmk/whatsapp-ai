@@ -1,16 +1,17 @@
+import { randomUUID } from 'node:crypto'
 import { createServer, Server } from 'node:http'
-import type { CacheStore, GroupMetadata } from '@whiskeysockets/baileys'
+import type { CacheStore, GroupMetadata, SignalKeyStore } from '@whiskeysockets/baileys'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { serve } from '@hono/node-server'
-import makeWASocket, { defaultReconnectPolicy, makeCacheableSignalKeyStore, proto } from '@whiskeysockets/baileys'
+import makeWASocket, { defaultReconnectPolicy, DisconnectReason, makeCacheableSignalKeyStore, proto } from '@whiskeysockets/baileys'
 import pino from 'pino'
 import qrcode from 'qrcode-terminal'
+import type { PairingInput, PairingStatus } from './api.js'
 import { createApi } from './api.js'
-import { bindEvents, isEventName } from './events.js'
-import { isOperationName } from './operations.js'
+import { bindEvents, eventNames, isEventName } from './events.js'
 import { openStore } from './store.js'
-import { deliverEvents } from './webhook.js'
+import { createWebhook } from './webhook.js'
 
 function secret(name: string) {
   const path = process.env[name + '_FILE']
@@ -54,17 +55,22 @@ function protocolCache(max: number, ttl: number): CacheStore {
   return { ...cache, get: <T>(key: string) => cache.get(key) as T | undefined }
 }
 
+for (const variable of ['BRIDGE_OPERATIONS', 'BRIDGE_DRAIN_ONLY']) {
+  if (process.env[variable] !== undefined) {
+    throw new Error('Remove obsolete ' + variable + ' from bridge configuration. See docs/bridge.md.')
+  }
+}
+
 const pair = process.argv.includes('--pair')
-const drainOnly = process.env.BRIDGE_DRAIN_ONLY === 'true'
-if (pair && drainOnly) throw new Error('Choose pairing or outbox recovery')
 if (pair && !process.stdout.isTTY) throw new Error('Pairing requires a private terminal')
-const token = pair || drainOnly ? undefined : secret('BRIDGE_TOKEN')
+const token = pair ? undefined : secret('BRIDGE_TOKEN')
 const storageKey = secret('STATE_KEY')
-const events = allowlist('BRIDGE_EVENTS', isEventName)
-const enabled = allowlist('BRIDGE_OPERATIONS', isOperationName)
-const history = enabled.has('messages.history')
-if (history && !events.has('messaging-history.set')) throw new Error('History requires a history event subscription')
-const url = events.size || drainOnly ? new URL(process.env.WEBHOOK_URL ?? '') : undefined
+const initialEvents = allowlist('BRIDGE_EVENTS', isEventName)
+const webhookUrl = process.env.WEBHOOK_URL
+const url = !pair && webhookUrl ? new URL(webhookUrl) : undefined
+const allowedEvents = process.env.BRIDGE_ALLOWED_EVENTS === undefined
+  ? eventNames
+  : allowlist('BRIDGE_ALLOWED_EVENTS', isEventName)
 if (url && (url.username || url.password || url.hash ||
     (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === '127.0.0.1')))) {
   throw new Error('Webhook requires HTTPS or the local test receiver')
@@ -80,54 +86,92 @@ process.umask(0o077)
 const directory = process.env.STATE_DIRECTORY ?? 'bridge-state.local'
 mkdirSync(directory, { recursive: true, mode: 0o700 })
 const store = openStore(join(directory, 'bridge.sqlite'), Buffer.from(storageKey, 'hex'))
-if (!drainOnly && pair === Boolean(store.auth.creds.me?.id)) {
-  throw new Error(pair ? 'Session already paired' : 'Pair session from a private terminal first')
+const isLinked = () => Boolean(store.auth.creds.me?.id && store.auth.creds.account)
+if (pair && isLinked()) throw new Error('Session already paired')
+const storedEvents = store.getSubscriptions()
+if (!pair && !storedEvents && [...initialEvents].some(event => !url || !allowedEvents.has(event))) {
+  throw new Error('Initial events require a configured webhook and must be allowed')
 }
-if (pair && (store.pending() || process.env.BRIDGE_OPERATIONS || process.env.BRIDGE_EVENTS)) {
-  throw new Error('Pairing requires an isolated state directory and empty allowlists')
+const events = new Set((storedEvents ?? [...initialEvents])
+  .filter(isEventName).filter(event => allowedEvents.has(event)))
+if (!pair && !url && (storedEvents?.length || events.size)) {
+  throw new Error('Configure WEBHOOK_URL for persisted subscriptions')
 }
-
-if (drainOnly && url && webhookSecret) {
-  const controller = new AbortController()
-  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => controller.abort())
-  try {
-    await deliverEvents(store, url, webhookSecret, controller.signal, fetch, true)
-    console.info('Pending webhook events:', store.pending())
-  } catch (error) {
-    if (!controller.signal.aborted) throw error
-  } finally {
-    store.close()
-  }
-} else {
-  await start()
+if (url && storedEvents?.length !== events.size) store.saveSubscriptions([...events])
+if (!pair) {
+  const count = store.removeLegacyOutbox()
+  if (count) console.warn('Removed undelivered legacy webhook events:', count)
 }
 
-async function start() {
-  const logger = pino({ level: 'silent' })
+const logger = pino({ level: 'silent' })
+const webhook = url && webhookSecret ? createWebhook(url, webhookSecret) : undefined
+let state = 'operator_required'
+let server: Server | undefined
+let socket: ReturnType<typeof makeWASocket> | undefined
+let stopping = false
+let transition = Promise.resolve()
+let attempt: PairingStatus | undefined
+let timer: NodeJS.Timeout | undefined
+let nextPairingAt = 0
+
+function fail(reason: string): never {
+  console.error('Bridge stopped:', reason)
+  process.exit(78)
+}
+
+function finishPairing(state: PairingStatus['state']) {
+  if (!attempt) return
+  attempt.state = state
+  delete attempt.qr
+  delete attempt.code
+  if (state !== 'connecting') clearTimeout(timer)
+}
+
+function endPairing(result: 'expired' | 'cancelled' | 'failed') {
+  finishPairing(result)
+  state = 'pairing'
+  const previous = socket
+  socket = undefined
+  transition = transition.then(async () => {
+    await previous?.destroy()
+    if (!stopping) state = 'operator_required'
+  }).catch(() => fail('pairing cleanup failed'))
+}
+
+function makeSocket(input?: PairingInput) {
   const groups = boundedCache<GroupMetadata>(32, 300000)
-  const controller = new AbortController()
-  let state = 'connecting'
-  let server: Server | undefined
-  function fail(reason: string): never {
-    console.error('Bridge stopped:', reason)
-    process.exit(78)
+  let requestedCode = false
+  const auth = store.auth.creds
+  const keys = store.auth.keys
+  const sessionKeys: SignalKeyStore = {
+    get: (type, ids) => auth === store.auth.creds ? keys.get(type, ids) : {},
+    set: data => { if (auth === store.auth.creds) return keys.set(data) },
+    async *listIds(type) {
+      for await (const id of keys.listIds(type)) {
+        if (auth !== store.auth.creds) return
+        yield id
+      }
+    },
   }
-
-  const socket = makeWASocket({
-    auth: { creds: store.auth.creds, keys: makeCacheableSignalKeyStore(store.auth.keys, logger, protocolCache(512, 300000)) },
+  const current = makeWASocket({
+    auth: { creds: auth, keys: makeCacheableSignalKeyStore(sessionKeys, logger, protocolCache(512, 300000)) },
     logger,
     autoConnect: false,
     reconnect(context) {
-      const delay = defaultReconnectPolicy(context)
-      if (delay === false && context.initiatedBy !== 'local') {
-        state = 'operator_required'
-        console.error('WhatsApp connection requires operator intervention.')
+      if (current !== socket || stopping) return false
+      const delay = input && !isLinked() && context.statusCode !== DisconnectReason.restartRequired
+        ? false
+        : defaultReconnectPolicy(context)
+      if (delay === false) {
+        if (pair) fail('pairing connection failed')
+        if (input && state === 'pairing') endPairing('failed')
+        else state = 'operator_required'
       }
       return delay
     },
     markOnlineOnConnect: false,
     syncFullHistory: false,
-    shouldSyncHistoryMessage: message => history &&
+    shouldSyncHistoryMessage: message => events.has('messaging-history.set') &&
       message.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND,
     getMessage: store.getMessage,
     cachedGroupMetadata: async jid => groups.get(jid),
@@ -137,85 +181,164 @@ async function start() {
     connectTimeoutMs: 15000,
     options: { redirect: 'error' },
   })
-  const sendMessage = socket.sendMessage
-  socket.sendMessage = async (jid, content, options) => {
-    if (jid.endsWith('@g.us') && !groups.get(jid)) groups.set(jid, await socket.groupMetadata(jid))
+  const sendMessage = current.sendMessage
+  current.sendMessage = async (jid, content, options) => {
+    if (jid.endsWith('@g.us') && !groups.get(jid)) groups.set(jid, await current.groupMetadata(jid))
     const generationOptions = { ...options, getUrlInfo: async () => undefined }
     return sendMessage(jid, content, generationOptions)
   }
 
-  socket.ev.on('creds.update', update => {
+  current.ev.on('creds.update', update => {
+    if (socket !== current) return
     try {
       Object.assign(store.auth.creds, update)
-      store.saveCreds()
+      if (isLinked()) store.saveCreds()
     } catch {
       fail('auth persistence failed')
     }
   })
-  socket.ev.on('connection.update', update => {
-    if (update.connection) {
+  current.ev.on('connection.update', update => {
+    if (socket !== current || stopping) return
+    if (update.connection && update.connection !== 'open' && state !== 'pairing' && state !== 'operator_required') {
       state = update.connection
-      const error = update.lastDisconnect?.error
-      const output = error && 'output' in error ? error.output : undefined
-      console.info('WhatsApp:', state, output?.statusCode ?? '')
+    }
+    if (input && state === 'pairing' && (update.isNewLogin || update.connection === 'close')) {
+      if (isLinked()) finishPairing('connecting')
+      else if (attempt) {
+        delete attempt.qr
+        delete attempt.code
+      }
     }
     if (update.qr) {
-      if (!pair) fail('operator pairing required')
-      qrcode.generate(update.qr, { small: true })
+      if (pair) {
+        qrcode.generate(update.qr, { small: true })
+      } else if (!input || !attempt || state !== 'pairing' || isLinked()) {
+        if (input && state === 'pairing') {
+          endPairing('failed')
+          return
+        }
+        state = 'operator_required'
+        void current.disconnect().catch(() => fail('disconnect failed'))
+      } else if (input.method === 'qr') {
+        attempt.state = 'waiting'
+        attempt.qr = update.qr
+      } else if (!requestedCode) {
+        requestedCode = true
+        void current.requestPairingCode(input.phone).then(code => {
+          if (socket !== current || !attempt || stopping || state !== 'pairing' || isLinked()) return
+          attempt.code = code
+          attempt.state = 'waiting'
+        }, () => {
+          if (socket === current && !isLinked() && !stopping) endPairing('failed')
+        })
+      }
     }
-    if (pair && state === 'open') {
-      store.saveCreds()
-      console.info('Linked device ready.')
-      setImmediate(() => { void shutdown() })
+    if (update.connection === 'open') {
+      state = 'open'
+      if (input && attempt?.state !== 'failed') finishPairing('linked')
+      if (pair) {
+        store.saveCreds()
+        console.info('Linked device ready.')
+        setImmediate(() => { void shutdown() })
+      }
     }
   })
   for (const name of ['groups.update', 'groups.upsert'] as const) {
-    socket.ev.on(name, list => { for (const group of list) group.id && groups.del(group.id) })
+    current.ev.on(name, list => { for (const group of list) group.id && groups.del(group.id) })
   }
-  socket.ev.on('group-participants.update', event => groups.del(event.id))
-  bindEvents(socket, store, events, fail, process.env.BRIDGE_LIVE_MESSAGES_ONLY === 'true')
+  current.ev.on('group-participants.update', event => groups.del(event.id))
+  if (!pair) bindEvents(current, store, events,
+    (event, data) => webhook?.publish(event, data, store.sessionId()),
+    fail, process.env.BRIDGE_LIVE_MESSAGES_ONLY === 'true', () => current === socket)
+  return current
+}
 
-  if (!pair && token) {
-    const app = createApi({ token, enabled, store, socket, status: () => state })
-    const listener = serve({
-      createServer,
-      fetch: app.fetch,
-      hostname: '127.0.0.1',
-      port,
-      serverOptions: { requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 8192 },
-    })
-    if (!(listener instanceof Server)) fail('Expected HTTP server')
-    server = listener
-    server.maxConnections = 32
-    server.maxRequestsPerSocket = 128
-    server.on('error', () => fail('HTTP listener failed'))
-  }
-  const delivery = url && webhookSecret ? deliverEvents(store, url, webhookSecret, controller.signal).catch(() => {
-    if (!controller.signal.aborted) fail('webhook delivery state failed')
-  }) : Promise.resolve()
+function connect(current: ReturnType<typeof makeWASocket>) {
+  void current.connect().catch(() => {
+    if (socket !== current || stopping || state === 'operator_required') return
+    if (pair) fail('pairing connection failed')
+    if (state === 'pairing') endPairing('failed')
+    else if (current.getStatus() !== 'reconnecting') state = 'operator_required'
+  })
+}
 
-  let stopping = false
-  async function shutdown() {
-    if (stopping) return
-    stopping = true
-    state = 'closing'
-    controller.abort()
-    const deadline = setTimeout(() => process.exit(1), 10000).unref()
-    await Promise.all([
-      delivery,
-      socket.destroy(),
-      new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve()),
-    ])
-    clearTimeout(deadline)
-    store.close()
-  }
-  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { void shutdown() })
-  try {
-    await socket.connect()
-  } catch {
-    if (!stopping) {
-      if (pair) fail('pairing connection failed')
-      state = 'operator_required'
-    }
-  }
+if (token) {
+  const app = createApi({
+    token, store, socket: () => socket, status: () => state, webhookStatus: webhook?.status,
+    subscriptions: { events, allowed: url ? allowedEvents : new Set(), configured: Boolean(url) },
+    pairing: {
+      begin(input) {
+        if (stopping || Date.now() < nextPairingAt) return
+        state = 'pairing'
+        nextPairingAt = Date.now() + 30000
+        const previous = socket
+        socket = undefined
+        const created: PairingStatus = {
+          id: randomUUID(), method: input.method, state: 'starting', expiresAt: Date.now() + 120000,
+        }
+        attempt = created
+        timer = setTimeout(() => {
+          if (created.state === 'connecting' && isLinked() && socket) {
+            finishPairing('failed')
+            state = 'connecting'
+          } else {
+            endPairing('expired')
+          }
+        }, 120000).unref()
+        transition = transition.then(async () => {
+          await previous?.destroy()
+          if (stopping || created.state !== 'starting') return
+          store.resetAuth()
+          socket = makeSocket(input)
+          connect(socket)
+        }).catch(() => fail('pairing setup failed'))
+        return created
+      },
+      get(id) { return attempt?.id === id ? attempt : undefined },
+      cancel(id) {
+        if (attempt?.id !== id) return false
+        if (attempt.state === 'cancelled') return true
+        if ((attempt.state !== 'starting' && attempt.state !== 'waiting') ||
+            (socket && isLinked())) return false
+        endPairing('cancelled')
+        return true
+      },
+    },
+  })
+  const listener = serve({
+    createServer,
+    fetch: app.fetch,
+    hostname: '127.0.0.1',
+    port,
+    serverOptions: { requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 8192 },
+  })
+  if (!(listener instanceof Server)) fail('Expected HTTP server')
+  server = listener
+  server.maxConnections = 32
+  server.maxRequestsPerSocket = 128
+  server.on('error', () => fail('HTTP listener failed'))
+}
+
+async function shutdown() {
+  if (stopping) return
+  stopping = true
+  state = 'closing'
+  clearTimeout(timer)
+  const deadline = setTimeout(() => process.exit(1), 10000).unref()
+  await transition
+  await Promise.all([
+    webhook?.stop(),
+    socket?.destroy(),
+    new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve()),
+  ])
+  clearTimeout(deadline)
+  store.close()
+}
+
+for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { void shutdown() })
+if (pair || isLinked()) {
+  if (pair) store.resetAuth()
+  state = 'connecting'
+  socket = makeSocket()
+  connect(socket)
 }
