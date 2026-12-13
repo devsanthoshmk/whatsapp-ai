@@ -14,6 +14,8 @@ export const cases = {
 
 export type Scenario = keyof typeof cases
 
+export const SCENARIO_SESSION_PREFIX = 'synthetic-queue-harness:'
+
 export interface Observation {
   attempt: number
   disposition: 'ack' | 'retry' | 'incomplete' | 'dead-letter'
@@ -23,9 +25,12 @@ export interface Observation {
 export function readScenario(raw: QueueBytes): Scenario | undefined {
   try {
     const input = JSON.parse(new TextDecoder().decode(raw))
-    if (typeof input.simulatedQueueFault !== 'string' || !Object.hasOwn(cases, input.simulatedQueueFault)) return
-    if (input.sessionId !== 'synthetic-queue-harness' ||
-      Object.keys(input).some(key => !['version', 'id', 'event', 'receivedAt', 'sessionId', 'data', 'simulatedQueueFault'].includes(key)) ||
+    if (typeof input.sessionId !== 'string' ||
+      !input.sessionId.startsWith(SCENARIO_SESSION_PREFIX)) return
+    const scenario = input.sessionId.slice(SCENARIO_SESSION_PREFIX.length)
+    if (!Object.hasOwn(cases, scenario)) return
+    if (Object.keys(input).some(key =>
+      !['version', 'id', 'event', 'receivedAt', 'sessionId', 'data'].includes(key)) ||
       Object.keys(input.data).some(key => !['type', 'messages'].includes(key)) ||
       input.data.messages.length < 1 || input.data.messages.length > 4 ||
       !input.data.messages.every((message: { key: { id: string } }) =>
@@ -34,7 +39,7 @@ export function readScenario(raw: QueueBytes): Scenario | undefined {
         typeof message.key.id === 'string' &&
         /^synthetic-[0-9a-f-]{36}$/.test(message.key.id),
       )) return
-    return input.simulatedQueueFault as Scenario
+    return scenario as Scenario
   } catch {
     return
   }

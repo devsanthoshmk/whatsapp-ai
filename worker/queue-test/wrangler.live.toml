@@ -35,3 +35,14 @@ storage = "sqlite"
 [exports.BridgeLink]
 type = "durable-object"
 storage = "sqlite"
+
+# Free-plan Workers Logs: hard-stopped at 0.5 GB/day, no billing. The consumer emits one
+# allowlisted JSON line per outcome and no invocation logs.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = false

@@ -97,8 +97,12 @@ export default {
     const receipt = /^\/receipts\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.exec(path)
     if (receipt && request.method === 'GET') {
       if (!await authorized(request, env)) return json({ error: 'unauthorized' }, 401)
-      const recorded = await env.RECEIPTS.getByName('queue-test').hasReceipt(receipt[1])
-      return json({ id: receipt[1], recorded })
+      const record = await env.RECEIPTS.getByName('queue-test').read(receipt[1])
+      if (!record) return json({ id: receipt[1], recorded: false })
+      return json({
+        id: receipt[1], recorded: true,
+        event: record.event, items: record.items, deliveries: record.deliveries,
+      })
     }
     return new Response(null, { status: 404 })
   },

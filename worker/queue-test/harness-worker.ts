@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers'
 import queueWorker, { QueueReceipts } from './index.ts'
 import { cases, readScenario } from './harness-fixtures.ts'
 import type { Observation } from './harness-fixtures.ts'
-import { acceptWebhook, parseLiveUpsert } from './webhook.ts'
+import { acceptWebhook, parseEvent } from './webhook.ts'
 import type { QueueBytes } from './webhook.ts'
 
 export { QueueReceipts }
@@ -70,9 +70,12 @@ export default {
     if (request.method === 'GET' && statusId) {
       const [observations, receipt] = await Promise.all([
         env.OBSERVATIONS.getByName('faults').get(statusId),
-        env.RECEIPTS.getByName('queue-test').hasReceipt(statusId),
+        env.RECEIPTS.getByName('queue-test').read(statusId),
       ])
-      return Response.json({ observations, receipt }, { headers: { 'cache-control': 'no-store' } })
+      return Response.json({
+        observations, receipt: receipt !== undefined,
+        event: receipt?.event, items: receipt?.items,
+      }, { headers: { 'cache-control': 'no-store' } })
     }
 
     return acceptWebhook(request, env.WEBHOOK_KEY, {
@@ -86,16 +89,17 @@ export default {
   async queue(batch, env) {
     const observations = env.OBSERVATIONS.getByName('faults')
     for (const message of batch.messages) {
-      const event = parseLiveUpsert(message.body)
+      const event = parseEvent(message.body)
       const scenario = readScenario(message.body)
-      if (!event || !scenario) {
+      if (!event.ok || !scenario) {
         message.ack()
         continue
       }
+      const { id: eventId } = event.value
 
       const attempt = message.attempts
       if (batch.queue === env.HARNESS_DEAD_LETTER_QUEUE) {
-        await observations.add(event.id, { attempt, disposition: 'dead-letter' })
+        await observations.add(eventId, { attempt, disposition: 'dead-letter' })
         message.ack()
         continue
       }
@@ -103,7 +107,7 @@ export default {
       const fault = cases[scenario]
       if ('status' in fault && (!fault.recover || attempt === 1)) {
         const downstream = new Response(null, { status: fault.status })
-        await observations.add(event.id, { attempt, disposition: 'retry', status: downstream.status })
+        await observations.add(eventId, { attempt, disposition: 'retry', status: downstream.status })
         message.retry()
         continue
       }
@@ -126,11 +130,11 @@ export default {
       }, env)
 
       if (acknowledged && scenario === 'incomplete-after-effect' && attempt === 1) {
-        await observations.add(event.id, { attempt, disposition: 'incomplete' })
+        await observations.add(eventId, { attempt, disposition: 'incomplete' })
         throw new Error('simulated_interruption_after_effect')
       }
 
-      await observations.add(event.id, { attempt, disposition: acknowledged ? 'ack' : 'retry' })
+      await observations.add(eventId, { attempt, disposition: acknowledged ? 'ack' : 'retry' })
       if (acknowledged) message.ack()
       else message.retry()
     }

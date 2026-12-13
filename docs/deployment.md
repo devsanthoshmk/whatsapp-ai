@@ -99,18 +99,37 @@ requires the service binding to the application Worker, the queue, `QueueReceipt
    `WEBHOOK_SECRET` when only the legacy name is configured. If both are set, they must hold
    different values only when the legacy archive still needs its old key; `/events` and the
    relay always use `WEBHOOK_KEY` first. Never commit a secret.
-4. Verify a signed synthetic batch returns `202` only after queue acceptance and that a
-   duplicate produces one receipt.
-5. Verify transient failures retry and persistent failures reach the DLQ.
+4. Verify a signed synthetic batch for each accepted event (`messages.upsert` with `notify`,
+   `messages.update`, `messages.delete` in both forms, `messages.reaction` and
+   `message-receipt.update`) returns `202` only after queue acceptance and that one receipt
+   carries the matching event name and item count. An exact duplicate must return `202` and
+   increment only the delivery counter.
+5. Verify transient failures retry and persistent failures reach the DLQ. Bad shape and unknown
+   events must return `400`, bad signatures and stale timestamps `401`, an oversized body
+   `413`, and a header/body ID mismatch `400`; none of the rejects enqueue a message.
 6. Keep the legacy `/bridge/v2/archive` route only as a rollback shadow; it is metadata-only
    and cannot drive AI.
-7. Verify `POST /events` (202 + receipt), `GET /link/v1/status` and one read-only relay
-   operation.
+7. Verify `GET /link/v1/status` and one read-only relay operation still work after the deploy.
+
+The receipt table migration is additive and runs on the live Durable Object at first use:
+`event TEXT NOT NULL DEFAULT 'messages.upsert'` and `deliveries INTEGER NOT NULL DEFAULT 1`
+are added while `seq`, `event_id`, `digest` and `message_count` are preserved. The previous
+Worker can still insert and call `record(id, digest, count)`/`hasReceipt(id)` after a rollback.
+Durable Object SQL evaluates cursors lazily, so every migration and write reads its cursor; a
+discarded `.exec()` would silently skip the statement.
 
 The live script was deployed with declarative `exports` (`default`, `QueueReceipts`,
 `BridgeLink`) and `keep_bindings` for the secret. Cloudflare's legacy `migrations` object is
 currently rejected client-side by the MCP validator even though the API accepts it; do not
-replace the `exports` block with `migrations` without re-testing the upload path.
+replace the `exports` block with `migrations` without re-testing the upload path. Keep the
+`keep_bindings: ["secret_text"]` entry: replacing the script without it drops `WEBHOOK_KEY` /
+`WEBHOOK_SECRET` and makes `/events` return `503`.
+
+Workers Logs is enabled for the live script (`[observability]` with `logs.invocation_logs =
+false`, head sampling 1). The free plan hard-stops at 0.5 GB/day with no billing. The Worker
+writes one allowlisted JSON line per outcome and never logs event IDs, session IDs, JIDs,
+message content, headers or tokens; rejected bodies are summarized only by a fixed code and
+HTTP status.
 
 The bridge now offers the hello token as a WebSocket subprotocol and the Worker verifies it
 before allocating a relay slot. The old Worker does not echo the subprotocol and the old bridge
@@ -141,10 +160,17 @@ When the source exists:
   Roll the Worker back with the bridge: the subprotocol check and the bridge's hello offer are
   a matched pair. If a distinct `WEBHOOK_KEY` was added, the legacy archive route keeps using
   `WEBHOOK_SECRET`, so old signing keeps working.
-- Queue: detach consumers, keep the queues for retention, redeploy the previous Worker
-  version if the relay must be withdrawn, and route the bridge back to the previous archive
-  URL if needed. The legacy route expects the v2 timestamp/signature format, not `/events`
-  headers; do not point the new bridge's `WEBHOOK_URL` at it.
+- Queue: before rolling back, stop producers/subscriptions for `messages.update`,
+  `messages.delete`, `messages.reaction` and `message-receipt.update`, keep the current
+  consumer attached until the queue drains, then redeploy the previous Worker. Detaching the
+  consumer first strands unprocessed messages until retention expires. The previous consumer
+  understands only `messages.upsert`, so any already-queued new event that reaches it
+  dead-letters instead of being recorded. Deploy the Worker and its Durable Object class
+  together: the old Worker → new DO direction is supported, the new consumer → old DO
+  direction is not. The receipt schema stays compatible in both directions. If the relay must
+  be withdrawn too, route the bridge back to the previous archive URL; the legacy route
+  expects the v2 timestamp/signature format, not `/events` headers, so do not point the new
+  bridge's `WEBHOOK_URL` at it.
 - App Worker: redeploy the previous version and restore the D1 backup if a migration ran.
 - Never replay delayed commands into a later linked session.
 - After a rollback, reboot once and confirm the intended unit, the guard and the cutoff marker
@@ -207,10 +233,18 @@ widening subscriptions.
 
 A one-minute health poll adds 1,440 Worker requests/day. The table excludes retries: each
 retry adds a queue read and possibly another write, so keep retry storms out of the working
-budget. Receipt writes add about one DO request per accepted delivery. These are per-feature
-estimates; the account-wide ceilings are shared with the Phase 3 Worker and any other scripts.
-Measure actual payload sizes and reconnect/poll rates after the first live traffic, and re-run
-this estimate before widening the subscription set. The egress guard and the 70% rule both
-apply: stop at the lower one.
+budget. Receipt writes add about one DO request per accepted delivery. Five event types do not
+multiply the per-event cost; each accepted event is still one intake request, one queue
+delivery and one receipt write. Workers Logs counts uncompressed ingestion including enriched
+attributes, not just the application line: a live queue event measured about 0.6 KB for a
+200-byte payload. At roughly 1 KB per event and two lines per accepted delivery, 200,000
+events/day is near 200 MB, about 40% of the shared 0.5 GB/day free allowance; the 70% working
+stop is about 350,000 log events/day. Current synthetic volume is a few MB/day. Re-check the
+account's observability usage before traffic approaches that stop line and lower
+`head_sampling_rate` rather than accepting dropped logs. These are per-feature estimates; the
+account-wide ceilings are shared with the Phase 3 Worker and any other scripts. Measure actual
+payload sizes and reconnect/poll rates after the first live traffic, and re-run this estimate
+before widening the subscription set. The egress guard and the 70% rule both apply: stop at
+the lower one.
 
 If a change cannot be shown to stay inside these numbers, stop and escalate before deploying.

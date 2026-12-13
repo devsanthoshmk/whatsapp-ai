@@ -19,7 +19,7 @@ end-to-end target is roughly **half built**.
 | Phase | Built | Live | Main gap |
 | --- | --- | --- | --- |
 | 1. Bridge | ~95% | ~90% | Linked and serving; live incoming event not observed yet |
-| 2. Queue | ~70% | ~60% | `/events` and relay deployed; consumer only writes receipts |
+| 2. Queue | ~85% | ~75% | Five signed events and relay deployed; consumer only writes receipts |
 | 3. Work | ~10–15% | ~10% | No queue consumer, AI loop or reply path |
 
 ## Production path today
@@ -84,35 +84,63 @@ connection and none during controlled tests. View-once download was not establis
 
 ### Phase 2 — queue
 
-- Signed `/events` intake for `messages.upsert` / `notify`, exact-byte HMAC, clock window,
-  event-ID match and a 120 KiB streaming cap.
+- Signed `/events` intake for five events: `messages.upsert` (`notify` only),
+  `messages.update`, `messages.delete`, `messages.reaction` and `message-receipt.update`.
+  Exact-byte HMAC, ±300 s clock window, header/body event-ID match and a 120 KiB streaming cap.
+- Strict envelope: unknown top-level keys fail with `400`; a recursive key scan rejects media
+  bytes, QR/pairing material, history dumps and credential material nested inside an accepted
+  event. `creds.update`, history, media-update, calls and every other event name are rejected.
 - Producer waits for queue acceptance before returning `202`.
-- Consumer with three retries, dead-letter queue and a SQLite Durable Object receipt table.
+- Event-agnostic consumer: parses with the same validator, records `{id, digest, event, item
+  count}` in the receipt Durable Object, and retries conflicts, malformed bytes or failed
+  writes up to the broker limit before the dead-letter queue.
+- Receipt table stores the event name and a redelivery counter, deduplicates by envelope ID and
+  retains the latest 1,000 rows. The schema change was applied additively to the live table;
+  the previous release's RPC shape still works for rollback.
 - Read-only relay (`/link`) to the bridge with hello-token admission before socket allocation
   and a caller session bound to every operation; plus an authenticated receipt lookup.
-- Hosted smoke passed nine scenarios: auth, duplicate, transient `429/500/503/504/507`,
-  persistent `400/507`, and interruption after a durable receipt but before acknowledgment.
+- Structured, content-free JSON log lines for accepted, rejected, delivered, duplicate,
+  conflict, failed and retry-exhausted outcomes. Workers Logs is enabled with
+  `invocation_logs = false` on the free plan (0.5 GB/day hard stop).
 
 Verified on 2026-12-13:
 
 ```text
 npm --prefix worker/queue-test run typecheck   pass
-npm --prefix worker/queue-test test            12/12 pass
+npm --prefix worker/queue-test test            43/43 pass
+./scripts/check.sh                             bridge 13/13, queue 43/43
 ```
 
-Live proof on 2026-12-13:
+Live proof on 2026-12-13 against `https://chat-assist-event-queue.sanpro.workers.dev`, with
+signed synthetic events:
 
 ```text
-signed POST /events             202; receipt recorded after the consumer (not synchronously)
-repeat + re-signed duplicate    202, one receipt row
-bad signature / ID / event      401 / 400 / 400
-GET /link/v1/status             200, state open, link.connected true
-anonymous relay call            401
-non-allowlisted operation       403
-operation without session       428
-operation with stale session    409
-operation with current session  200 (account.privacy)
+POST /events messages.upsert          202; receipt event=messages.upsert items=2
+POST /events messages.update          202; receipt event=messages.update items=1
+POST /events messages.delete (keys)   202; receipt event=messages.delete items=2
+POST /events messages.delete (all)    202; receipt event=messages.delete items=1
+POST /events messages.reaction        202; receipt event=messages.reaction items=1
+POST /events message-receipt.update   202; receipt event=message-receipt.update items=1
+exact duplicate envelope              202; same receipt, deliveries 1 -> 2, still one row
+invalid shape / unknown event         400 / 400
+nested history-sync notification      400
+bad signature / stale timestamp       401 / 401
+header-body mismatch                  400
+oversized body                        413
+previous-release receipt              200; event=messages.upsert items=1 deliveries=1
+GET /link/v1/status                   200, state open, link.connected true
+anonymous relay call                  401
+non-allowlisted operation             403
+operation without session             428
+operation with stale session          409
+operation with current session        200 (account.privacy)
 ```
+
+The prior hosted fault smoke (2026-12-13) covered auth, duplicate, transient
+`429/500/503/504/507`, persistent `400/507`, and interruption after a durable receipt but
+before acknowledgment. This release keeps that ack/retry/DLQ path; the new suite re-covers it
+locally and the live run proves the generalized intake and receipt schema against the deployed
+Queue and Durable Object.
 
 ### Phase 3 — work
 

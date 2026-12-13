@@ -10,10 +10,10 @@ state; [`bridge.md`](bridge.md) for the signature the bridge produces.
 ```text
 Bridge (Phase 1)
   → signed POST /events
-  → Cloudflare ingress Worker (verify, bound, enqueue raw bytes)
+  → Cloudflare ingress Worker (verify, bound, validate, enqueue raw bytes)
   → Queue
   → consumer Worker
-      → durable receipt / effect
+      → durable receipt in the receipt Durable Object
       → ack, retry or dead-letter
 ```
 
@@ -22,76 +22,225 @@ it; there is no local outbox. Once accepted, Cloudflare owns retries and retenti
 
 ## Intake contract
 
-For the new bridge, the ingress Worker exposes `POST /events`:
+The ingress Worker exposes `POST /events`:
 
 1. Read at most **120 KiB** of raw UTF-8 bytes with a streaming cap.
 2. Verify the HMAC over the exact bytes using the lowercase hex key as UTF-8 text:
    `v1.<timestamp>.<event-id>.<raw body>`.
-3. Require a fresh timestamp (for example ±300 seconds) and that the header event ID equals
-   the body `id`.
-4. Validate `version: 1`, the event name, the envelope shape and the allowed event set.
-5. Await `env.WHATSAPP_EVENTS.send(raw)`; return `202` only after the queue accepts the
+3. Require a ten-digit Unix-seconds timestamp within ±300 seconds, a UUID header event ID,
+   and a 64-character lowercase hex signature.
+4. Require the header event ID to equal the body `id`.
+5. Validate `version: 1`, the event name, the envelope and the per-event shape below.
+6. Await `env.WHATSAPP_EVENTS.send(raw)`; return `202` only after the queue accepts the
    message. Return `503` on enqueue failure.
-6. Keep signing secrets in Worker secrets. Do not enqueue credentials, pairing challenges,
-   or data the consumer does not need.
 
-The queue message limit is **128 KB**. The bridge caps at 120 KiB, so do not add large
-parsed copies or metadata. Enqueue the raw body once, not both parsed and raw.
+Enqueued bytes are the signed bytes, unmodified. The queue message limit is **128 KB**; the
+120 KiB bridge cap leaves room for the envelope and any Queue metadata. Never enqueue a
+parsed copy as well.
 
-The prototype currently accepts only `messages.upsert` with `type: "notify"`, a non-empty
-`messages` array and a non-empty `key.id` on every message. Other events in the bridge catalog
-need their own validation before intake.
+### Envelope
+
+Exactly these keys are accepted; unknown top-level keys are rejected so a signed body cannot
+smuggle history, credentials or media wrappers past the event name:
+
+| Field | Rule |
+| --- | --- |
+| `version` | `1` |
+| `id` | UUID grammar. The bridge uses v4; the legacy archive shadow derives v8 IDs, so the version nibble is not restricted. |
+| `event` | One of the accepted events below. |
+| `receivedAt` | Positive safe integer (milliseconds). |
+| `sessionId` | Optional non-empty string, at most 128 characters. The legacy shadow omits it. |
+| `data` | Required; shape per event. |
+
+Baileys objects inside `data` may carry additional protocol fields; required identity fields
+are validated and unknown protobuf fields are allowed. The body cap bounds them.
+
+### Accepted events
+
+| Event | `data` shape | Item count |
+| --- | --- | --- |
+| `messages.upsert` | Object with exactly `messages`, `type`, optional `requestId`. `type` must be `notify`; `messages` is a non-empty array; each item has a `key` with a non-empty `id`; `message`, when present, is an object or `null`. | `messages.length` |
+| `messages.update` | Non-empty array of `{key, update}`: key with non-empty `id`; `update` object (may contain `message: null` for a revoke). | array length |
+| `messages.delete` | Exactly one form: `{keys: [{id, ...}, ...]}` with at least one key, or `{jid: string, all: true}`. Both forms together, an empty key list or extra fields are rejected. | `keys.length`, or `1` for the all-by-JID form |
+| `messages.reaction` | Non-empty array of `{key, reaction}`: key with non-empty `id`; `reaction` object. `reaction.text` may be absent, `null` or a string (empty/`null` is a removal); a nested actor `reaction.key` is validated when present. | array length |
+| `message-receipt.update` | Non-empty array of `{key, receipt}`: key with non-empty `id`; `receipt` object, with optional string `userJid` (inside the receipt, as Baileys emits it). | array length |
+
+The key check requires a non-empty `id` (at most 512 characters), allows nullable
+`remoteJid`/`participant`/`fromMe` and the LID alias fields, and allows extra key fields.
+
+`connection.update` is **not** accepted in this rollout. The bridge redacts it, but many
+updates carry only `{}` and Phase 2 has no use for the metadata; accepting it would add a
+queue round trip and a receipt for no effect. Add it with a dedicated metadata validator when
+Phase 3 needs it.
+
+Rejected by name, with `400 unknown_event`: `creds.update`, pairing/QR material,
+`messaging-history.set`, `messages.media-update` (media ciphertext and IV), `chats.*`,
+`contacts.*`, `groups.*`, calls, newsletters and every other bridge event. A recursive key
+check also rejects the known carriers of media bytes, history payloads, pairing material and
+credentials: `mediaData`, `qr`, `historySync`,
+`protocolMessage.historySyncNotification`, `protocolMessage.appStateSyncKeyShare`,
+`pairingEphemeralKeyPair`, `advSecretKey`, `noiseKey`, `signedIdentityKey`, `signedPreKey`,
+`registrationId`, `rootKey`, `appStateSyncKey` and `accountSignatureKey`, wherever they are
+nested inside an accepted event. Ordinary message content, media descriptors and small
+thumbnails are allowed. This is a field-name denylist over a 120 KiB authenticated body, not
+a content classifier: it blocks the named Baileys branches and the size cap bounds everything
+else. Do not add payload inspection in the intake path.
+
+### HTTP responses
+
+| Status | Meaning |
+| --- | --- |
+| `202` | Queue accepted the raw bytes. Body is empty. |
+| `400` | Invalid JSON or envelope, unknown event, invalid event shape, forbidden nested material, or header/body ID mismatch. |
+| `401` | Missing/bad signature, timestamp outside ±300 seconds, or malformed event-ID header. |
+| `413` | Body exceeds 120 KiB. |
+| `503` | Intake is unconfigured (missing/malformed secret) or the queue send failed. |
+| `404` / `405` | Wrong path / method. |
 
 ## Consumer contract
 
-- Deduplicate by envelope ID for exact redelivery, and by session + WhatsApp message key for
-  effects that can repeat under a new envelope ID.
-- Acknowledge only after the effect and its checkpoint are durable.
-- Acknowledge a duplicate only after confirming its durable receipt.
-- Retry transient failures; route persistent failures to the dead-letter queue.
-- Delivery can duplicate or reorder messages. Do not depend on queue order.
-- A delayed message from an older session must be reconciled, not executed against the
-  current WhatsApp link.
-- Do not log payloads. Log event type, counters and error codes only.
+The consumer is event-agnostic:
 
-Recommended batch settings (currently deployed): batch 5, one-second wait, three retries,
-dead-letter queue, 24-hour retention.
+1. Parse the queue bytes with the same validator as intake.
+2. Compute SHA-256 over the exact queue bytes.
+3. Ask the receipt Durable Object to record `{id, digest, event, itemCount}`.
+4. Ack only after the durable call returns `recorded` or `duplicate`. Retry `conflict`.
+5. Retry a failed receipt write or a malformed queue body. After the fourth attempt the
+   broker moves the message to the dead-letter queue; log `event_retry_exhausted` but do not
+   claim the transfer happened.
+6. Do no AI, tool, media or reply work. That is Phase 3.
+
+`MAX_DELIVERY_ATTEMPTS = 4` matches the deployed `max_retries = 3` (one initial attempt plus
+three retries); a unit test keeps the constant and all three Wrangler configs in sync. Batch
+items are independent; delivery can duplicate or reorder messages. Malformed queue bytes are
+poison: they get only the bounded broker retries and no downstream work.
 
 ## Durable Object receipt
 
-The prototype consumer uses one SQLite Durable Object, `QueueReceipts`, named
-`queue-test` / `chat-assist-event-queue`:
+One SQLite Durable Object, `QueueReceipts`, named `queue-test`:
 
-- Table `receipts(seq, event_id UNIQUE, digest, message_count)`.
-- A transaction returns `recorded`, `duplicate` or `conflict`.
-- Retains the latest 1,000 receipts.
+- Table `receipts(seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, digest TEXT NOT
+  NULL, message_count INTEGER NOT NULL, event TEXT NOT NULL, deliveries INTEGER NOT NULL)`.
+- `message_count` is the physical item-count column carried over from the upsert-only
+  release; `event` defaults to `messages.upsert` and `deliveries` to `1`.
+- A transaction returns `recorded`, `duplicate` (same digest) or `conflict` (different
+  digest for the same ID). A duplicate increments a content-free counter, so a redelivery is
+  visible without storing a second row; a conflict changes nothing.
+- A conflict retries, then dead-letters.
+- Retains the latest **1,000 receipts**, trimmed by `seq`.
 - Deduplication is bounded by that window: once an ID is evicted, a delayed redelivery can be
   recorded again. Phase 3 still needs effect deduplication by session + message key.
-- A conflicting body for a retained ID retries, then dead-letters.
-- `GET /receipts/:id` reads the receipt behind the caller token for verification.
+- Schema setup is additive and idempotent. On a live upsert-only table it runs
+  `ALTER TABLE receipts ADD COLUMN event TEXT NOT NULL DEFAULT 'messages.upsert'` and the same
+  for `deliveries`; existing `seq`, `event_id`, `digest` and `message_count` values are kept.
+  A previous Worker release can still insert after the migration, and `record(id, digest,
+  count)` plus `hasReceipt(id)` remain on the Durable Object for rolling deploy and rollback.
+- SQLite cursors are lazy in the Durable Object: every migration and write must read its
+  cursor (`.toArray()`), or the statement does not run. Unit tests reproduce this laziness.
+- `GET /receipts/:id` reads `{id, recorded, event, items, deliveries}` behind the caller
+  token. It is a content-free diagnostic route, not a public API, and returns `no-store`.
 
 This proves bounded receipt deduplication at intake, not exactly-once processing: a repeat is
-still enqueued and the consumer discards it only while its receipt is retained. It is **not** an
-event log and does not run application work.
+still enqueued and the consumer discards it only while its receipt is retained. It is **not**
+an event log and does not run application work.
 
-## Fault behavior (verified)
+## Observability
 
-The local and hosted harness covered:
+The Worker emits one structured JSON line per outcome, using an allowlist of scalar fields:
+`at`, `name`, `items`, `bytes`, `code`, `status`, `attempt`. It never logs event IDs, session
+IDs, JIDs, message content, headers, tokens or exception text.
+
+| Line | When |
+| --- | --- |
+| `event_accepted` | After the queue accepted the bytes (`name`, `items`, `bytes`). |
+| `event_rejected` | Every intake rejection, with a fixed code and HTTP status. |
+| `event_delivered` | Receipt recorded. |
+| `event_duplicate` | Same digest under a retained ID. |
+| `event_conflict` / `receipt_failed` | Retryable consumer outcomes. |
+| `event_retry_exhausted` | Final attempt; the broker is expected to move it to the DLQ. |
+| `queue_message_invalid` | Queue bytes failed validation. |
+
+Workers Logs is enabled for the live script with `invocation_logs = false`, full sampling.
+Cloudflare measures ingestion as uncompressed event size including enriched attributes, not
+just the serialized application line, and the free plan hard-stops at **0.5 GB/day** shared
+with traces and the account's other observability products. A live queue event measured about
+0.6 KB for a 200-byte payload; at roughly 1 KB per ingested event, a fetch plus a consumer line
+per event puts 200,000 log events/day near 200 MB (about 40% of the allowance). The 70% working
+stop is about 350,000 log events/day. Current synthetic volume is a few MB/day. Re-check the
+account's observability usage before traffic approaches that stop line, and lower
+`head_sampling_rate` rather than accepting dropped or overage logs.
+
+## Phase 3 handoff (documented, not implemented)
+
+- The only queue is `chat-assist-whatsapp-events`. Cloudflare Queues allows **one consumer
+  Worker per queue**, so Phase 3 must extend or replace this Worker's `queue()` handler. Do
+  not create a second queue, a second consumer or a new cost-adding service binding.
+- Phase 2 creates no D1 history and no event log. Its only durable artifact is the 1,000-row
+  receipt table, which is a bounded redelivery guard and not a work queue.
+- Phase 3 deduplicates effects, not envelopes. A redelivery of one state transition must be a
+  no-op; a later, distinct transition must not be swallowed by envelope-level dedup. Use an
+  event-specific effect identity:
+  - `messages.upsert`: session + full message key. Insert once; a newer `messageTimestamp`
+    replaces content, an older one does not.
+  - `messages.update`: session + key + the update's own timestamp/version. Successive edits
+    are ordered states (latest wins), not one deduplicated upsert.
+  - `messages.delete`: session + key. The all-by-JID form has no message key, so apply a
+    session + `remoteJid` deletion epoch/timestamp and tombstone every message at or before
+    it; a late message with an earlier timestamp stays deleted.
+  - `messages.reaction`: session + target key + reactor identity + reaction timestamp/ordinal.
+    Add, remove and re-add are state transitions; only the same transition is idempotent.
+  - `message-receipt.update`: session + target key + recipient `userJid` + receipt
+    type/timestamp. Receipts from different recipients or at different stages are separate
+    state.
+  The full message key is `key.remoteJid`, `key.fromMe`, `key.id`, `key.participant` and the
+  LID alias fields when present. Do not use a single `session + key + event name` key: it
+  would collapse repeated edits, reaction toggles and per-recipient receipts.
+- A missing or stale session must be reconciled, not executed. The legacy archive shadow
+  omits `sessionId`, carries a deterministic v8 ID and has no message content; Phase 3 must
+  not treat it as live work.
+- Envelope receipts only deduplicate an exact redelivery while the ID is inside the 1,000-row
+  window. Phase 3 must still be idempotent for a new envelope ID carrying the same effect.
+
+## Fault behavior
+
+Covered by unit tests in `worker/queue-test/*.test.ts`:
 
 | Fault | Result |
 | --- | --- |
-| Bad signature, stale timestamp, mismatched ID, oversized body | `401` / `400` / `413`; nothing enqueued |
-| Exact duplicate | `202`; one durable receipt; duplicate acknowledged |
-| Transient `429`, `500`, `503`, `504`, `507` | Retried once, then acknowledged with a receipt |
-| Persistent `400`, `507` | Four delivery attempts, then dead-letter |
-| Receipt written, throw before ack | Redelivered; duplicate detected; acknowledged |
-| Mixed batch with one interrupted item | Sibling redelivered; each event still had one receipt |
-| Restart with the same local state | Receipts survived; duplicate still acknowledged |
-| Live signed `POST /events` (2026-12-13) | `202`; one receipt; repeat and re-signed duplicate still one row |
-| Live bad signature / mismatched ID / unsupported event | `401` / `400` / `400`; nothing enqueued |
+| Bad signature, stale timestamp, malformed ID, header/body mismatch, oversized body | `401` / `401` / `401` / `400` / `413`; nothing enqueued |
+| Unknown event or invalid event shape | `400`; nothing enqueued |
+| Forbidden nested media, history or credential material | `400`; nothing enqueued |
+| Exact duplicate delivery | `202`; one retained receipt; duplicate acknowledged and counted |
+| Conflicting bytes under a retained ID | Retried on each attempt, then expected in the DLQ |
+| Receipt write failure | Retried; fourth attempt logs exhaustion |
+| Malformed queue body | Retried without downstream work; fourth attempt logs exhaustion |
+| Batch with one failed item | Siblings still recorded and acknowledged |
+| SQLite file closed and reopened | Receipt and duplicate/conflict behavior survives |
+| Legacy upsert-only table | Additively migrated; old row and old RPC shape still work |
+| Lazily evaluated SQL cursor | Migration and writes still execute |
 
-The harness does not exhaust Cloudflare CPU, memory or quota, and does not send WhatsApp
-messages or call AI.
+The prior hosted smoke (upsert path, 2026-12-13) exercised real Queue retries, the DLQ and a
+restart. This release reuses that ack/retry/DLQ path and adds the generalized validators and
+receipt columns; it was not re-run as a hosted harness deployment.
+
+Live proof on 2026-12-13, against `https://chat-assist-event-queue.sanpro.workers.dev` with
+signed synthetic events:
+
+```text
+POST /events messages.upsert          202, receipt event=messages.upsert items=2
+POST /events messages.update          202, receipt event=messages.update items=1
+POST /events messages.delete (keys)   202, receipt event=messages.delete items=2
+POST /events messages.delete (all)    202, receipt event=messages.delete items=1
+POST /events messages.reaction        202, receipt event=messages.reaction items=1
+POST /events message-receipt.update   202, receipt event=message-receipt.update items=1
+exact duplicate of one envelope       202, same receipt, deliveries 1 -> 2
+invalid shape / unknown event         400 / 400
+nested history-sync notification      400
+bad signature / stale timestamp       401 / 401
+header-body mismatch                  400
+oversized body                        413
+previous-release receipt              200, event=messages.upsert items=1 (defaulted by migration)
+```
 
 ## Live routes
 
@@ -99,45 +248,34 @@ The deployed `chat-assist-event-queue` serves:
 
 | Route | Purpose |
 | --- | --- |
-| `POST /events` | Full-envelope signed intake. Deployed and verified 2026-12-13. |
+| `POST /events` | Signed intake for the five accepted events. |
 | `GET /link/v1/status` | Authenticated relay to the bridge status. |
 | `POST /link/v1/operations/<name>` | Authenticated relay to the read-only operation allowlist. |
-| `GET /receipts/:id` | Authenticated receipt lookup for one event ID. |
+| `GET /receipts/:id` | Authenticated, content-free receipt lookup. |
 | `POST /bridge/v2/archive` | Legacy rollback shadow; metadata-only. |
 
-`/events` accepts only `messages.upsert` / `notify`, validates the envelope and enqueues the
-exact raw bytes. The bridge's `LINK_URL` opens the WSS at `/link`; the hello token is offered as
-the `v1.hello.<hmac>` subprotocol and checked before the relay allocates a socket. Callers
-authenticate with `Authorization: Bearer HMAC-SHA-256("v1.caller", WEBHOOK_KEY ??
-WEBHOOK_SECRET)` and may only reach `GET /v1/status` plus the read-only allowlist in
-`relay-protocol.ts`. Operations must send `X-Bridge-Session-Id`; the relay forwards it
-unchanged so a stale caller gets `409 session_changed`. Missing session returns `428`. The
-relay caps four pending calls, times out at 20 seconds, rejects responses over 300 KiB and
-binds each pending call to the socket that received it. See [`bridge.md`](bridge.md) for the
-bridge side.
-
-`GET /receipts/:id` is a diagnostic route, not a public API. It returns `{id, recorded}` for
-one envelope ID and uses the same caller token.
-
-The legacy archive route still forwards to the old application Worker and enqueues a synthetic
-metadata-only event. It is a rollback shadow, not the new path.
+Callers authenticate with `Authorization: Bearer HMAC-SHA-256("v1.caller", WEBHOOK_KEY ??
+WEBHOOK_SECRET)`. The bridge's `LINK_URL` opens the WSS at `/link`; the hello token is offered
+as the `v1.hello.<hmac>` subprotocol and checked before the relay allocates a socket.
+Operations must send `X-Bridge-Session-Id`; the relay forwards it unchanged so a stale caller
+gets `409 session_changed`. Missing session returns `428`. The relay caps four pending calls,
+times out at 20 seconds, rejects responses over 300 KiB and binds each pending call to the
+socket that received it.
 
 ## Limits and cost
 
-Cloudflare Queues on Workers Free currently includes **10,000 operations/day** and 24-hour
-retention. Each write, read or delete counts per 64 KB block; retries consume more operations.
-A normal small delivery uses write + read + delete. Budget roughly:
+Cloudflare Queues on Workers Free includes **10,000 operations/day** and 24-hour retention.
+Each write, read or delete counts per 64 KB block; retries consume more operations. A normal
+small delivery uses write + read + delete. Budget roughly:
 
 - ~3,333 small deliveries/day, or
 - ~1,666 two-block deliveries/day,
 
 before retries, dead-letter and other workloads. The 70% stop line is about **2,333 small
-deliveries/day** or **1,166 two-block deliveries/day**. Keep the account on Workers Free for a
-zero-cost rollout. Verify current pricing and limits at rollout.
-
-The alternative SQLite Durable Object event log (Kafka-style offsets, consumer checkpoints,
-leases) was designed but is **not built**. Build it only if retained replay and independent
-consumer offsets are required; otherwise the managed queue is simpler.
+deliveries/day** or **1,166 two-block deliveries/day**. At 500 small events/day the queue
+uses about 1,500 operations (15%), one Worker fetch and one consumer batch per event, one DO
+request, and well under 1 MB of DO storage. Keep the account on Workers Free for a zero-cost
+rollout and verify current limits at rollout.
 
 ## Local run
 
@@ -167,11 +305,23 @@ npx wrangler dev -c wrangler.harness.toml --local --ip 127.0.0.1 --port 8798 \
 In a second shell, run `node --env-file="$test_dir/fixture.env" harness-run.ts
 http://127.0.0.1:8798`.
 
+## Rollback
+
+The receipt schema is additive and the old Durable Object RPC methods still exist, so a
+Worker rollback preserves receipts. The new consumer talks to the new RPC shape, so deploy the
+Worker and its Durable Object class together; the old Worker → new DO direction is supported,
+the new consumer → old DO direction is not. The old consumer cannot parse the newly accepted
+event types: before rolling back, stop producers/subscriptions for `messages.update`,
+`messages.delete`, `messages.reaction` and `message-receipt.update`, keep the current consumer
+attached until the queue drains, then redeploy the previous Worker. Do not detach the consumer
+first, or unprocessed events sit in the queue until retention expires. Already-queued new
+events that reach an old consumer dead-letter rather than being recorded. See
+[`deployment.md`](deployment.md).
+
 ## Gaps
 
-- Only `messages.upsert` / `notify` is accepted; no updates, reactions, deletes, history or
-  receipts.
-- The relay allowlist is read-only; replies and other mutations are not exposed yet.
+- `connection.update` and every event outside the five above are rejected.
 - The consumer does no AI, tools, context, media or reply work.
-- No effect-level idempotency yet; the receipt DO deduplicates envelopes only.
+- No effect-level idempotency yet; the receipt DO deduplicates envelopes only, within 1,000
+  rows.
 - The bridge → queue hop is lossy.

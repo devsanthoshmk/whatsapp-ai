@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { test } from 'node:test'
 import { ARCHIVE_PATH, forwardArchive } from './legacy-archive.ts'
-import { parseLiveUpsert } from './webhook.ts'
+import { parseEvent } from './webhook.ts'
 
 const secret = 'synthetic-v2-secret'
 const inbound = {
@@ -60,11 +60,11 @@ test('forwards exact signed bytes and waits for the queue before returning the o
       assert.equal(batch.length, 1)
       assert.equal(batch[0].contentType, 'bytes')
       const raw = new TextDecoder().decode(batch[0].body)
-      const message = parseLiveUpsert(batch[0].body)
-      assert.ok(message)
+      const parsed = parseEvent(batch[0].body)
+      assert.ok(parsed.ok)
       assert.deepEqual(JSON.parse(raw), {
-        version: 1, id: message.id, event: 'messages.upsert', receivedAt: inbound.timestampMs,
-        data: { type: 'notify', messages: [{ key: { id: message.id } }] },
+        version: 1, id: parsed.value.id, event: 'messages.upsert', receivedAt: inbound.timestampMs,
+        data: { type: 'notify', messages: [{ key: { id: parsed.value.id } }] },
       })
       await pending.promise
     },

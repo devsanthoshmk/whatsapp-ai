@@ -1,40 +1,36 @@
 const MAX_BODY_BYTES = 120 * 1024
 const MAX_CLOCK_SKEW_SECONDS = 300
 const encoder = new TextEncoder()
-const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
-export type QueueBytes = ArrayBuffer | Uint8Array<ArrayBuffer>
+export { isEventId, isRecord, parseEvent } from './events.ts'
+export type { QueueBytes } from './events.ts'
+import { isEventId, parseEvent } from './events.ts'
+import { logger as defaultLogger } from './observability.ts'
+import type { Logger } from './observability.ts'
 
-export interface LiveUpsert {
-  id: string
-  messageCount: number
+export const MAX_EVENT_BODY_BYTES = MAX_BODY_BYTES
+
+export type RejectionCode =
+  | 'unconfigured'
+  | 'bad_timestamp'
+  | 'bad_event_id'
+  | 'bad_signature'
+  | 'body_too_large'
+  | 'invalid_body'
+  | 'invalid_envelope'
+  | 'unknown_event'
+  | 'invalid_shape'
+  | 'forbidden_payload'
+  | 'event_id_mismatch'
+  | 'enqueue_failed'
+
+function noContent(status: number, headers?: Record<string, string>): Response {
+  return new Response(null, { status, ...(headers ? { headers } : {}) })
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-export function parseLiveUpsert(raw: QueueBytes): LiveUpsert | undefined {
-  try {
-    const envelope: unknown = JSON.parse(decoder.decode(raw))
-    if (!isRecord(envelope) || envelope.version !== 1 || envelope.event !== 'messages.upsert' ||
-      typeof envelope.id !== 'string' || !isEventId(envelope.id) ||
-      typeof envelope.receivedAt !== 'number' || !Number.isSafeInteger(envelope.receivedAt) ||
-      (envelope.sessionId !== undefined && typeof envelope.sessionId !== 'string') ||
-      !isRecord(envelope.data) || envelope.data.type !== 'notify' ||
-      !Array.isArray(envelope.data.messages) || envelope.data.messages.length === 0 ||
-      !envelope.data.messages.every(message => isRecord(message) && isRecord(message.key) &&
-        typeof message.key.id === 'string' && message.key.id.length > 0)) {
-      return
-    }
-    return { id: envelope.id, messageCount: envelope.data.messages.length }
-  } catch {
-    return
-  }
-}
-
-function isEventId(id: string): boolean {
-  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)
+function reject(logger: Logger, code: RejectionCode, status: number): Response {
+  logger.warn('event_rejected', { code, status })
+  return noContent(status)
 }
 
 export async function readBoundedBody(
@@ -77,43 +73,48 @@ export async function verifySignedBytes(
     expected[i] = Number.parseInt(signature.slice(i * 2, i * 2 + 2), 16)
   }
   return crypto.subtle.verify('HMAC', key, expected, signed)
-
 }
 
 export async function acceptWebhook(
   request: Request,
   secret: string | undefined,
   queue: { send(raw: Uint8Array<ArrayBuffer>, options: QueueSendOptions): Promise<unknown> },
+  logger: Logger = defaultLogger,
 ): Promise<Response> {
-  if (new URL(request.url).pathname !== '/events') return new Response(null, { status: 404 })
-  if (request.method !== 'POST') return new Response(null, { status: 405, headers: { Allow: 'POST' } })
-  if (!secret || !/^[0-9a-f]{64}$/.test(secret)) return new Response(null, { status: 503 })
+  if (new URL(request.url).pathname !== '/events') return noContent(404)
+  if (request.method !== 'POST') return noContent(405, { Allow: 'POST' })
+  if (!secret || !/^[0-9a-f]{64}$/.test(secret)) return reject(logger, 'unconfigured', 503)
 
   const timestamp = request.headers.get('x-bridge-timestamp') ?? ''
   const id = request.headers.get('x-bridge-event-id') ?? ''
   const signature = request.headers.get('x-bridge-signature') ?? ''
   if (!/^\d{10}$/.test(timestamp) ||
-    Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > MAX_CLOCK_SKEW_SECONDS ||
-    !isEventId(id) || !/^[0-9a-f]{64}$/.test(signature)) {
-    return new Response(null, { status: 401 })
+    Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > MAX_CLOCK_SKEW_SECONDS) {
+    return reject(logger, 'bad_timestamp', 401)
   }
+  if (!isEventId(id)) return reject(logger, 'bad_event_id', 401)
+  if (!/^[0-9a-f]{64}$/.test(signature)) return reject(logger, 'bad_signature', 401)
 
   const raw = await readBoundedBody(request.body, MAX_BODY_BYTES).catch(() => null)
-  if (raw === undefined) return new Response(null, { status: 413 })
-  if (raw === null) return new Response(null, { status: 400 })
+  if (raw === undefined) return reject(logger, 'body_too_large', 413)
+  if (raw === null) return reject(logger, 'invalid_body', 400)
 
   if (!await verifySignedBytes(secret, `v1.${timestamp}.${id}.`, raw, signature)) {
-    return new Response(null, { status: 401 })
+    return reject(logger, 'bad_signature', 401)
   }
 
-  const event = parseLiveUpsert(raw)
-  if (!event || event.id !== id) return new Response(null, { status: 400 })
+  const parsed = parseEvent(raw)
+  if (!parsed.ok) return reject(logger, parsed.code, 400)
+  if (parsed.value.id !== id) return reject(logger, 'event_id_mismatch', 400)
 
+  const bytes = raw.byteLength
   try {
     await queue.send(new Uint8Array(raw), { contentType: 'bytes' })
-    return new Response(null, { status: 202 })
   } catch {
-    console.warn('queue_enqueue_failed')
-    return new Response(null, { status: 503 })
+    return reject(logger, 'enqueue_failed', 503)
   }
+  logger.info('event_accepted', {
+    name: parsed.value.event, items: parsed.value.itemCount, bytes,
+  })
+  return noContent(202)
 }

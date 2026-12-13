@@ -1,6 +1,11 @@
 import { DurableObject } from 'cloudflare:workers'
-import { acceptWebhook, parseLiveUpsert } from './webhook.ts'
-import type { QueueBytes } from './webhook.ts'
+import { consumeMessages } from './consumer.ts'
+import { ensureReceiptSchema, readReceipt, recordReceipt } from './receipts.ts'
+import type {
+  ReceiptInput, ReceiptRecord, ReceiptStorage, RecordResult,
+} from './receipts.ts'
+import type { QueueBytes } from './events.ts'
+import { acceptWebhook } from './webhook.ts'
 
 interface Env {
   WEBHOOK_KEY?: string
@@ -8,37 +13,47 @@ interface Env {
   RECEIPTS: DurableObjectNamespace<QueueReceipts>
 }
 
-const RECEIPT_LIMIT = 1000
-
 export class QueueReceipts extends DurableObject<Env> {
+  private readonly receipts: ReceiptStorage
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
-    ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS receipts (
-        seq INTEGER PRIMARY KEY,
-        event_id TEXT NOT NULL UNIQUE,
-        digest TEXT NOT NULL,
-        message_count INTEGER NOT NULL
-      )
-    `)
+    const sql = ctx.storage.sql
+    this.receipts = {
+      exec<T extends Record<string, string | number | null>>(
+        query: string, ...bindings: (string | number | null)[]
+      ) {
+        return { toArray: () => sql.exec<T>(query, ...bindings).toArray() }
+      },
+      transactionSync: callback => ctx.storage.transactionSync(callback),
+    }
+    ensureReceiptSchema(this.receipts)
   }
 
-  record(id: string, digest: string, messageCount: number): 'recorded' | 'duplicate' | 'conflict' {
-    const sql = this.ctx.storage.sql
-    return this.ctx.storage.transactionSync(() => {
-      const existing = sql.exec<{ digest: string }>(
-        'SELECT digest FROM receipts WHERE event_id = ?', id,
-      ).toArray()[0]
-      if (existing) return existing.digest === digest ? 'duplicate' : 'conflict'
-
-      sql.exec('INSERT INTO receipts (event_id, digest, message_count) VALUES (?, ?, ?)', id, digest, messageCount)
-      sql.exec('DELETE FROM receipts WHERE seq <= (SELECT MAX(seq) FROM receipts) - ?', RECEIPT_LIMIT)
-      return 'recorded'
-    })
+  /**
+   * Accepts both the current input object and the three-argument form used by the previous
+   * Worker release. During a rolling deployment, and after a rollback, an older Worker can
+   * still call this object; the adapter keeps its upsert receipts working.
+   */
+  record(input: ReceiptInput | string, digest?: string, itemCount?: number): RecordResult {
+    if (typeof input === 'string') {
+      if (typeof digest !== 'string' || typeof itemCount !== 'number') {
+        throw new Error('legacy receipt arguments incomplete')
+      }
+      return recordReceipt(this.receipts, {
+        id: input, digest, event: 'messages.upsert', itemCount,
+      })
+    }
+    return recordReceipt(this.receipts, input)
   }
 
+  read(id: string): ReceiptRecord | undefined {
+    return readReceipt(this.receipts, id)
+  }
+
+  /** Kept for the previous Worker release's receipt lookup and rollback. */
   hasReceipt(id: string): boolean {
-    return this.ctx.storage.sql.exec('SELECT 1 FROM receipts WHERE event_id = ?', id).toArray().length === 1
+    return readReceipt(this.receipts, id) !== undefined
   }
 }
 
@@ -48,31 +63,6 @@ export default {
   },
 
   async queue(batch, env) {
-    const receipts = env.RECEIPTS.getByName('queue-test')
-    for (const message of batch.messages) {
-      const raw = message.body
-      const event = parseLiveUpsert(raw)
-      if (!event) {
-        console.warn('queue_invalid_message')
-        message.retry()
-        continue
-      }
-
-      try {
-        const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', raw))
-        const digest = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('')
-        const result = await receipts.record(event.id, digest, event.messageCount)
-        if (result === 'conflict') {
-          console.warn('queue_conflicting_event')
-          message.retry()
-          continue
-        }
-        console.info(result === 'recorded' ? 'queue_receipt_recorded' : 'queue_duplicate_delivery')
-        message.ack()
-      } catch {
-        console.warn('queue_receipt_failed')
-        message.retry()
-      }
-    }
+    await consumeMessages(batch.messages, env.RECEIPTS.getByName('queue-test'))
   },
 } satisfies ExportedHandler<Env, QueueBytes>

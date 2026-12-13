@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHmac, randomInt, randomUUID } from 'node:crypto'
 import { setTimeout as pause } from 'node:timers/promises'
-import { cases } from './harness-fixtures.ts'
+import { cases, SCENARIO_SESSION_PREFIX } from './harness-fixtures.ts'
 import type { Observation, Scenario } from './harness-fixtures.ts'
 
 interface Status {
@@ -31,8 +31,7 @@ function fixture(scenario: Scenario) {
     id,
     event: 'messages.upsert',
     receivedAt: Date.now(),
-    sessionId: 'synthetic-queue-harness',
-    simulatedQueueFault: scenario,
+    sessionId: SCENARIO_SESSION_PREFIX + scenario,
     data: {
       type: 'notify',
       messages: Array.from({ length: randomInt(1, 5) }, () => ({
