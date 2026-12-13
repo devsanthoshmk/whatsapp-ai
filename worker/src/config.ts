@@ -45,6 +45,8 @@ export interface WorkConfig {
   d1WritesPerDay: number
   jobsPerDay: number
   replyEnabled: boolean
+  /** The private `groups.create` tool route is off unless the operator enables it. */
+  groupToolEnabled: boolean
   jidAllowlist: ReadonlySet<string>
 }
 
@@ -80,6 +82,7 @@ export function readConfig(env: {
   MAX_D1_WRITES_PER_DAY?: string
   MAX_JOBS_PER_DAY?: string
   REPLY_ENABLED?: string
+  GROUP_TOOL_ENABLED?: string
   WORK_TEST_JID_ALLOWLIST?: string
 }): WorkConfig {
   const requested = env.AI_MODEL?.trim()
@@ -93,6 +96,7 @@ export function readConfig(env: {
     ),
     jobsPerDay: boundedInt(env.MAX_JOBS_PER_DAY, HARD_JOBS_PER_DAY, HARD_JOBS_PER_DAY),
     replyEnabled: env.REPLY_ENABLED === 'true',
+    groupToolEnabled: env.GROUP_TOOL_ENABLED === 'true',
     jidAllowlist: parseAllowlist(env.WORK_TEST_JID_ALLOWLIST),
   }
 }

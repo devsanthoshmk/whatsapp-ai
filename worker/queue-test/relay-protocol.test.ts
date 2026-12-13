@@ -2,8 +2,9 @@ import { createHmac } from 'node:crypto'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  linkToken, normalizeSecret, publicOperationName, relayOperations, relayRequestAllowed,
-  safeEqual, validIdempotencyKey, validRelayStatus, workOperationName, workToken,
+  linkToken, normalizeSecret, publicOperationName, relayMutationOperations, relayOperations,
+  relayRequestAllowed, safeEqual, validIdempotencyKey, validRelayStatus, workOperationName,
+  workToken,
 } from './relay-protocol.ts'
 
 const secret = 'ab'.repeat(32)
@@ -48,7 +49,12 @@ test('relay only accepts status and allowlisted read operations', () => {
   assert.equal(relayRequestAllowed('POST', '/v1/operations/account.privacy'), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text', true), true)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.create'), false)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.create', true), true)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.participants', true), false)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.subject', true), false)
   assert.equal(relayRequestAllowed('GET', '/v1/operations/messages.text', true), false)
+  assert.equal(relayRequestAllowed('GET', '/v1/operations/groups.create', true), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.edit'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.media-download'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/pairing'), false)
@@ -59,9 +65,21 @@ test('relay only accepts status and allowlisted read operations', () => {
   assert.ok(relayOperations.size > 0)
 })
 
+test('only the two reviewed mutations are allowlisted, and no wider operation is', () => {
+  assert.deepEqual([...relayMutationOperations].sort(), ['groups.create', 'messages.text'])
+  assert.equal(relayOperations.has('groups.create'), true)
+  assert.equal(relayOperations.has('messages.text'), true)
+  assert.equal(relayOperations.has('groups.participants'), false)
+  assert.equal(relayOperations.has('groups.subject'), false)
+  assert.equal(relayOperations.has('groups.leave'), false)
+  assert.equal(relayOperations.has('messages.edit'), false)
+})
+
 test('the public fetch can never route the mutation surface', () => {
   assert.equal(publicOperationName('/link/v1/operations/contacts.lookup'), 'contacts.lookup')
   assert.equal(publicOperationName('/work/v1/operations/messages.text'), null)
+  assert.equal(publicOperationName('/link/v1/operations/groups.create'), 'groups.create')
+  assert.equal(workOperationName('/work/v1/operations/groups.create'), 'groups.create')
   assert.equal(workOperationName('/work/v1/operations/messages.text'), 'messages.text')
   assert.equal(workOperationName('/link/v1/operations/messages.text'), null)
   assert.equal(workOperationName('/work/v1/operations/contacts.lookup'), 'contacts.lookup')

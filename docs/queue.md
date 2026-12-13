@@ -291,8 +291,9 @@ The deployed `chat-assist-event-queue` serves:
 
 The mutation surface is **not** on this public fetch. It is a named entrypoint,
 `WorkRelayEntrypoint`, reachable only through the Phase 3 `RELAY` service binding. `POST
-/work/v1/operations/messages.text` on the workers.dev URL returns `404`; the entrypoint then
-requires the work token, mutation gate, session and idempotency key.
+/work/v1/operations/messages.text` or `POST /work/v1/operations/groups.create` on the
+workers.dev URL returns `404`; the entrypoint then requires the work token, mutation gate,
+session and idempotency key.
 
 Callers authenticate with `Authorization: Bearer HMAC-SHA-256("v1.caller", WEBHOOK_KEY ??
 WEBHOOK_SECRET)`. The bridge's `LINK_URL` opens the WSS at `/link`; the hello token is offered
@@ -304,10 +305,10 @@ socket that received it.
 
 The mutation entrypoint is not a wider public surface. It additionally requires
 `x-work-caller: HMAC-SHA-256("v1.work", secret)`, a valid `Idempotency-Key` (16–128 characters
-from the safe alphabet), and `RELAY_MUTATIONS_ENABLED === "true"`. The public `/link` path
-denies any mutation even when the gate is on. The relay protocol forwards the same
-`Idempotency-Key` to the bridge link frame; the bridge validates it before calling the
-operation.
+from the safe alphabet), and `RELAY_MUTATIONS_ENABLED === "true"`. Only two operations pass
+admission: `messages.text` and `groups.create`. The public `/link` path denies any mutation
+even when the gate is on. The relay protocol forwards the same `Idempotency-Key` to the
+bridge link frame; the bridge validates it before calling the operation.
 
 ## Limits and cost
 
@@ -326,10 +327,12 @@ request, and well under 1 MB of DO storage.
 The Phase 3 handoff adds **no queue operation**: it is one service-binding fetch inside the
 existing consumer delivery. It adds one `chat-assist-work` Worker request per chunk (one per
 envelope up to five items and at most eight chunks per delivery), one D1 job write per effect
-and, when replies are enabled, one relay request per send attempt. The worst-case Phase 3
-estimate is in [`worker.md`](worker.md#budgets-and-free-tier): ~5,200 D1 writes/day and ≤5,000
-reserved AI neurons/day at the 200-job cap. Keep the account on Workers Free for a zero-cost
-rollout and verify current limits at rollout.
+and, when replies are enabled, one relay request per send attempt. A `groups.create` tool call
+is one internal work Worker request plus one private relay request; it is not a queue path and
+writes no D1 row. The worst-case Phase 3 estimate is in
+[`worker.md`](worker.md#budgets-and-free-tier): ~5,200 D1 writes/day and ≤5,000 reserved AI
+neurons/day at the 200-job cap. Keep the account on Workers Free for a zero-cost rollout and
+verify current limits at rollout.
 
 ## Local run
 

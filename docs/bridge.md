@@ -21,8 +21,8 @@ handles QR/phone-code pairing. It does **not** run AI, store chat history or sea
 - Command receipts live for seven days. An unresolved mutation stays reserved for manual
   reconciliation.
 - The HTTP API binds to `127.0.0.1:8788` by default and uses bearer authentication.
-- An optional outbound WSS link exposes read-only operations to the queue Worker without an
-  inbound port or Tunnel.
+- An optional outbound WSS link exposes read-only operations and the two gated mutations to the
+  queue Worker without an inbound port or Tunnel.
 
 Local use:
 
@@ -46,6 +46,8 @@ BRIDGE_ALLOWED_EVENTS=messages.upsert,messages.update,messages.delete,messages.r
 BRIDGE_EVENTS=messages.upsert
 WEBHOOK_URL=https://your-worker.workers.dev/events
 LINK_URL=wss://your-worker.workers.dev/link
+# Keep the relay read-only. Set true only for the reviewed mutation allowlist.
+RELAY_MUTATIONS_ENABLED=false
 ```
 
 `BRIDGE_ALLOWED_EVENTS` is the operator scope. Omitted or empty denies every event; list the
@@ -53,6 +55,11 @@ events the operator may subscribe to. `BRIDGE_EVENTS` seeds the initial subscrip
 encrypted database is authoritative. A first start with `BRIDGE_EVENTS` outside the allowed
 set, or without `WEBHOOK_URL`, fails instead of silently widening. A fresh bridge reports
 `state: "operator_required"`.
+
+`RELAY_MUTATIONS_ENABLED` is the bridge's own relay mutation gate and defaults to false. While
+false, the outbound link refuses both allowlisted mutations even when the queue's gate is on.
+Turning it on exposes only `messages.text` and `groups.create`; every other mutation, media
+download and pairing stays on the loopback bearer API.
 
 ## Worker contract
 
@@ -144,11 +151,15 @@ before allocating any socket. It then sends
 within 10 seconds. The token is HMAC-SHA-256 over `v1.hello` keyed by `WEBHOOK_KEY` (or
 `WEBHOOK_SECRET` when only that is set on the queue Worker).
 
-The relay may call `GET /v1/status` and only the read-only operations listed in
-`bridge/src/link.ts` (mirrored in `worker/queue-test/relay-protocol.ts`). Mutations, media
-download, pairing and subscription changes are not exposed. Operations carry
-`X-Bridge-Session-Id`; the relay forwards the caller's expected session unchanged, so a call
-queued before a relink fails with `409 session_changed` instead of reading the new account.
+The relay may call `GET /v1/status`, the read-only operations listed in
+`bridge/src/link.ts` (mirrored in `worker/queue-test/relay-protocol.ts`) and exactly two
+mutations: `messages.text` and `groups.create`. Both mutations also require the bridge gate
+`RELAY_MUTATIONS_ENABLED=true`, an `Idempotency-Key` and `X-Bridge-Session-Id`; only the queue
+Worker's named `WorkRelayEntrypoint` supplies them, and its own `RELAY_MUTATIONS_ENABLED` gate
+must be on too. Every other mutation, media download, pairing and subscription change is not
+exposed. Operations carry `X-Bridge-Session-Id`; the relay forwards the caller's expected
+session unchanged, so a call queued before a relink fails with `409 session_changed` instead
+of reading the new account.
 At most four calls are pending, each times out after 20 seconds, and a response over 300 KiB
 is rejected. Reconnect backoff is 1–30 seconds; a handshake error, socket error, send failure
 or missing `ready` frame schedules another attempt. A relay outage does not stop the WhatsApp
@@ -198,7 +209,7 @@ approval.
 - Recent message cache is 256 entries, not a chat archive.
 - Media download through the bridge is bounded to about 192 KiB and 15 seconds.
 - One socket; starting a pairing attempt replaces the previous connection.
-- The relay is read-only for now; the Phase 3 reply path needs a reviewed mutation allowlist
-  with idempotency and session checks.
+- The relay exposes only `messages.text` and `groups.create` as gated mutations. Every other
+  mutation still needs a reviewed allowlist entry, idempotency and a session check.
 - Deployment steps are in [`deployment.md`](deployment.md); current deployed state is in
   [`status.md`](status.md).

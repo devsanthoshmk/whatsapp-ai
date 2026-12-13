@@ -6,11 +6,12 @@ path.
 deployed; [`bridge.md`](bridge.md) for the bridge API; [`queue.md`](queue.md) for intake,
 retries and the handoff sender.
 
-## Implemented slice (2026-12-13)
+## Implemented slice (2026-12-14)
 
 The first production-shaped slice is a separate Worker, `chat-assist-work`, in `worker/src`.
-It has **no public route** and `workers_dev = false`; the only caller is the Phase 2 consumer
-through a `WORK` service binding.
+It has **no public route** and `workers_dev = false`; the only current caller is the Phase 2
+consumer through a `WORK` service binding. A second internal route serves one explicit tool,
+`groups.create`, but it is neither on a public URL nor wired to the AI loop.
 
 ```text
 Phase 2 consumer
@@ -23,9 +24,10 @@ Phase 2 consumer
   → Phase 2 acks only when the handoff accepted and every owned job is stable
 ```
 
-What this slice deliberately does **not** do: tools, context retrieval, history, media, a
-conversation loop, or effects for events other than live text upserts. Those remain the target
-contract below and are not built yet.
+What this slice deliberately does **not** do: a model-driven tool loop, context retrieval,
+history, media, or effects for events other than live text upserts. Those remain the target
+contract below and are not built yet. The one tool route is a separate, directly called
+internal surface and never runs inside a model call.
 
 ## Handoff contract
 
@@ -214,6 +216,54 @@ Gates and defaults:
   `gate_closed` with `relay_unconfigured`.
 - A `409 session_changed` is a stop, not a retry. A relink invalidates old session commands.
 
+## Group creation tool (`groups.create`)
+
+One internal route, `POST /v1/tools/groups.create`, forwards to the queue's private mutation
+entrypoint, which calls the bridge's existing `groups.create`. It is tools-only: no model call,
+no D1 write and no job change. Because this Worker has no route and `workers_dev = false`, the
+route is reachable only through an internal service binding; no binding calls it yet, and the
+public `/link` relay never routes it.
+
+```text
+POST /v1/tools/groups.create                  (internal only)
+  x-bridge-session-id: <session captured by the caller>
+  idempotency-key: <16–128 safe characters, stable for one intended create>
+  {
+    "subject": "bounded group name",
+    "participants": ["<user JID>", ...],
+    "memberShareGroupHistoryMode": "admin_share" | "all_member_share"   (optional)
+  }
+```
+
+Input is strict and bounded before the relay: subject 1–256 characters, 1–32 unique
+participant user JIDs, optional history mode. Unknown keys, group/broadcast JIDs, duplicate
+participants and bodies over 16 KiB are rejected. The bridge revalidates the subject,
+participant grammar/count and history mode.
+
+| Result | Tool response |
+| --- | --- |
+| Bridge `200` with a `@g.us` group ID | `200 {"ok":true,"groupJid":"<id>@g.us"}` |
+| `200` without a valid group ID | `502 outcome_unknown`; never assume created |
+| Queue or bridge mutation gate closed | `403 mutations_disabled` |
+| Tool route gate closed | `403 tools_disabled` |
+| Missing/oversized session | `428 session_required` / `400 invalid_input` |
+| Missing/malformed idempotency key | `400 idempotency_key_required` |
+| Invalid input | `400 invalid_input`; malformed JSON `400 invalid_json`; oversized body `413 body_too_large` |
+| Relay `503` / `429` | `503` with `retryable: true`; the caller retries with the same key |
+| `409 session_changed`, `outcome_unknown`, `idempotency_conflict` | `409`; stop, do not create again |
+| `502` / `504` upstream | `502 outcome_unknown` |
+| Missing relay binding or malformed `RELAY_CALLER_KEY` | `503 relay_unconfigured` |
+
+Gates and guarantees:
+
+- `GROUP_TOOL_ENABLED = "false"` in `wrangler.work.toml`. While false the route returns
+  `403 tools_disabled` before any relay request. It is independent of `REPLY_ENABLED`.
+- Even when enabled, group creation needs the queue's `RELAY_MUTATIONS_ENABLED = "true"` **and**
+  the bridge's `RELAY_MUTATIONS_ENABLED = "true"`. The bridge also enforces the session and the
+  idempotency receipt, so a retry with the same key replays a completed create instead of
+  creating a second group.
+- The tool never picks participants or a subject itself; a caller supplies them explicitly.
+
 ## Budgets and free tier
 
 Self-imposed caps are hard stops, checked before the spend:
@@ -235,16 +285,21 @@ Worst-case daily estimate at the 200-job cap:
 
 | Resource | Estimate | Share of free ceiling |
 | --- | --- | --- |
-| Workers requests | ~200–320 handoffs + 24 cron + health checks | <1% of 100,000 |
+| Workers requests | ~200–320 handoffs + 24 cron + health checks; +2 per group tool call | <1% of 100,000 |
 | Queue operations | unchanged Phase 2 path (~3 per small delivery) | with 500 events/day, ~15% of 10,000 |
-| D1 writes | ~5,200 (budgeted 12/job + 4/envelope + retention ≤2,000) | ~5% of 100,000; ~17% of the 30,000 cap |
+| D1 writes | ~5,200 (budgeted 12/job + 4/envelope + retention ≤2,000); group tool 0 | ~5% of 100,000; ~17% of the 30,000 cap |
 | D1 reads | ~6,000 | <1% of 5M |
-| Workers AI | ≤5,000 reserved, ~700 measured at typical size | 50% reserved of 10,000; 70% stop respected |
+| Workers AI | ≤5,000 reserved, ~700 measured at typical size; group tool 0 | 50% reserved of 10,000; 70% stop respected |
 | Durable Objects | 0 new (D1 + cron only) | — |
 | R2 | 0 | — |
 | D1 storage | ~6 MB at 200 jobs/day × 30 days | <1% of 5 GB |
-| Logs | ~2–4 allowlisted lines per event; ~2 MB/day at 500 events | <1% of 0.5 GB/day |
-| GCP | unchanged bridge traffic | existing budget applies |
+| Logs | ~2–4 allowlisted lines per event; +1 per group tool call | <1% of 0.5 GB/day |
+| GCP | unchanged bridge traffic; one `groups.create` per tool call | existing budget applies |
+
+The group creation tool adds no queue operation, model call or D1 row: one internal Worker
+request plus one private relay request per explicit invocation. It has no daily counter and
+relies on being unreachable from a public URL plus the three independent gates; keep it off
+until an approved caller and an operating limit exist.
 
 The 10 ms CPU/request free limit is not threatened by this slice: the CPU work is JSON
 validation and SQL statement construction; model and relay waits do not consume CPU.
@@ -253,8 +308,9 @@ validation and SQL statement construction; model and relay waits do not consume 
 
 One structured JSON line per outcome, with an allowlist of scalar fields: `at`, `name`,
 `items`, `bytes`, `code`, `status`, `attempt`, `state`, `created`, `skipped`, `jobs`,
-`neurons`. No session IDs, JIDs, message IDs, text, prompts, tokens or exception text.
-`invocation_logs = false` keeps Workers Logs on the free plan (0.5 GB/day hard stop).
+`neurons`. No session IDs, JIDs, message IDs, group IDs, text, prompts, tokens or exception
+text. `tool_groups_create` records only `state`, `code` and `status`. `invocation_logs = false`
+keeps Workers Logs on the free plan (0.5 GB/day hard stop).
 
 ## Acceptance tests
 
@@ -276,6 +332,10 @@ Covered by `worker/test/*.test.ts` and the Phase 2 suite:
   chunks is rejected before any handoff.
 - The public fetch does not route `/work`; mutation admission exists only on the named
   service-binding entrypoint.
+- The group tool is off by default, rejects widened input before the relay, and returns only a
+  validated `@g.us` group ID. A malformed success body is `outcome_unknown`, never a create.
+- A group retry reuses the same idempotency key; a closed gate, stale session or conflicting
+  key stops instead of creating a second group.
 - Daily AI and D1 caps fail closed before overage; invalid caps fail closed to zero.
 - Non-text, from-me, unsupported and non-allowlisted items never become jobs.
 - Logs carry counts and fixed codes only.
@@ -284,7 +344,8 @@ Covered by `worker/test/*.test.ts` and the Phase 2 suite:
 
 - Event-specific effects for `messages.update`, `delete`, `reaction` and receipts. They are
   recorded as envelope markers and acknowledged; they do not mutate jobs.
-- Context retrieval, conversation memory, tools, media and long-context history.
+- Context retrieval, conversation memory, a model-driven tool loop, media and long-context
+  history. The explicit `groups.create` tool is not wired into any of them.
 - A real-chat allowlist workflow. The only allowlist variable is still the test allowlist,
   committed empty.
 - Automatic reconciliation of `reconcile` rows and delivery receipts.

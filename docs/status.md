@@ -4,7 +4,7 @@
 **Source of truth:** this page. Phase contracts are in [`bridge.md`](bridge.md),
 [`queue.md`](queue.md) and [`worker.md`](worker.md).
 
-**Last verified:** 2026-12-13.
+**Last verified:** 2026-12-14.
 
 ## Headline
 
@@ -12,9 +12,10 @@ The new bridge is **linked and `open`** on the VM and is now the only WhatsApp s
 service is disabled. The queue Worker serves the signed `/events` ingress, a session-bound
 read-only WebSocket relay and an internal Phase 3 handoff. The first Phase 3 slice
 (`chat-assist-work`) is deployed in shadow mode: it creates durable D1 jobs, makes one pinned
-Workers AI call, stores the reply and stops at `ready` because both reply gates are off. No
-live incoming WhatsApp event has been observed yet. The end-to-end target is roughly **60%
-built**.
+Workers AI call, stores the reply and stops at `ready` because both reply gates are off. A
+gated, tools-only `groups.create` route is built in the checkout but not deployed and not
+wired to any caller. No live incoming WhatsApp event has been observed yet. The end-to-end
+target is roughly **60% built**.
 
 ## Phase scorecard
 
@@ -22,7 +23,7 @@ built**.
 | --- | --- | --- | --- |
 | 1. Bridge | ~95% | ~90% | Linked and serving; live incoming event not observed yet |
 | 2. Queue | ~90% | ~80% | Five signed events, relay and handoff deployed; no real inbound event observed |
-| 3. Work | ~35% | ~30% | Thin text-upsert slice only; no tools, context, history or media; replies gated off |
+| 3. Work | ~40% | ~30% | Explicit gated `groups.create` tool built, not deployed; no model-driven tools, context or history; replies gated off |
 
 ## Production path today
 
@@ -43,6 +44,10 @@ chat-assist-event-queue
   ├─ /link/v1/* → read-only relay
   ├─ named WorkRelayEntrypoint → private mutation route (service binding only, gate false)
   └─ /bridge/v2/archive → whatsapp-ai-worker (legacy shadow)
+
+chat-assist-work (checkout only, not deployed)
+  └─ POST /v1/tools/groups.create → named WorkRelayEntrypoint
+       (GROUP_TOOL_ENABLED false; no caller binding)
 ```
 
 The new bridge is the only socket. `messages.upsert` is subscribed, but delivery remains best
@@ -63,11 +68,12 @@ to arrive; none has been observed since linking.
 - 149 typed operations with idempotency and session checks.
 - QR/phone-code pairing and relink.
 - Bounded media download through the bridge.
-- Outbound WSS relay with a read-only allowlist, hello-token admission, four pending calls,
-  a 20-second call timeout, a 300 KiB response cap and 1–30-second reconnect backoff.
+- Outbound WSS relay with a read-only allowlist plus two gated mutations, hello-token admission,
+  four pending calls, a 20-second call timeout, a 300 KiB response cap and 1–30-second
+  reconnect backoff.
 - `sharp` installed on the VM; the three image operations are available.
 
-Verified on 2026-12-13:
+Verified on 2026-12-14:
 
 ```text
 npm --prefix bridge run typecheck   pass
@@ -111,18 +117,18 @@ connection and none during controlled tests. View-once download was not establis
   (`WorkRelayEntrypoint`) with a caller HMAC (`X-Work-Caller`) and a separate mutation gate.
   The public fetch routes only `/link` and returns `404` for `/work`; a service binding with
   `entrypoint = "WorkRelayEntrypoint"` is the only way in. Mutations stay off
-  (`RELAY_MUTATIONS_ENABLED=false`); `messages.text` is allowlisted in code but denied by the
-  gate.
+  (`RELAY_MUTATIONS_ENABLED=false`); `messages.text` and `groups.create` are allowlisted in
+  code but denied by the gate.
 - Structured, content-free JSON log lines for accepted, rejected, delivered, duplicate,
   conflict, failed and retry-exhausted outcomes. Workers Logs is enabled with
   `invocation_logs = false` on the free plan (0.5 GB/day hard stop).
 
-Verified on 2026-12-13:
+Verified on 2026-12-14:
 
 ```text
 npm --prefix worker/queue-test run typecheck   pass
-npm --prefix worker/queue-test test            68/68 pass
-./scripts/check.sh                             bridge 14/14, worker 60/60, queue 68/68
+npm --prefix worker/queue-test test            69/69 pass
+./scripts/check.sh                             bridge 14/14, worker 75/75, queue 69/69
 ```
 
 Live proof on 2026-12-13 against `https://chat-assist-event-queue.sanpro.workers.dev`, with
@@ -181,6 +187,12 @@ Queue and Durable Object.
   `/work/v1/operations/messages.text` with `X-Bridge-Session-Id` and a stable
   `Idempotency-Key`, maps `503/429` to bounded retries, and stops on `409 session_changed`,
   `outcome_unknown` or `idempotency_conflict`.
+- Group creation is implemented as one explicit tool, not an AI tool loop. Internal
+  `POST /v1/tools/groups.create` validates subject (1–256), 1–32 unique participant user JIDs
+  and an optional history mode, then calls the queue's private `groups.create` entrypoint with
+  the caller's session and idempotency key. It is gated by `GROUP_TOOL_ENABLED=false`, which is
+  independent of `REPLY_ENABLED`, and still needs both `RELAY_MUTATIONS_ENABLED` gates. It
+  writes no D1 row and calls no model. The route has no caller binding and is not deployed.
 - Caps: 7,000 AI neurons/day, 30,000 estimated D1 writes/day, 200 jobs/day. Caps fail closed
   (`429`-equivalent rejection or a `ready` job without a model call) and never overage.
 - The old AI engine `whatsapp-ai-worker` is untouched and still deployed. `worker/wrangler.toml`
@@ -188,11 +200,11 @@ Queue and Durable Object.
   `worker/` refuses/fails safe instead of replacing the new app; `wrangler.work.toml` is the
   deploy config for `chat-assist-work`.
 
-Verified on 2026-12-13:
+Verified on 2026-12-14:
 
 ```text
 npm --prefix worker run typecheck   pass
-npm --prefix worker test            60/60 pass
+npm --prefix worker test            75/75 pass
 ```
 
 Live shadow proof on 2026-12-13 against the deployed `chat-assist-work` with both reply gates
@@ -229,7 +241,7 @@ remain in D1.
 | GCP VM | `whatsapp-baileys-vm`, `us-central1-a` | RUNNING; new bridge active and linked; old service disabled |
 | Cloudflare Worker | `whatsapp-ai-worker` | Deployed; old AI engine; idle; rollback |
 | Cloudflare Worker | `chat-assist-event-queue` | Deployed; `/events`, `/link`, named work mutation entrypoint, `/receipts`, legacy archive, receipt + handoff consumer |
-| Cloudflare Worker | `chat-assist-work` | Deployed; no route, `workers_dev` off, `WORK` binding only; reply gates off |
+| Cloudflare Worker | `chat-assist-work` | Deployed (build before the group tool); no route, `workers_dev` off, `WORK` binding only; reply gates off |
 | Queue | `chat-assist-whatsapp-events` | 24 h retention, batch 5, 3 retries |
 | Dead-letter | `chat-assist-whatsapp-events-dlq` | No consumer |
 | D1 | `whatsapp-ai-db` | Migrations `0001`–`0006`; chat archive disabled/purged; `work_*` tables hold the synthetic proofs |
@@ -245,13 +257,15 @@ Exact account IDs, queue IDs, paths and commands are in the git-ignored
 1. **No live inbound event yet.** The bridge is linked and `messages.upsert` is subscribed,
    but no incoming message has produced a signed `/events` delivery; the receipt table still
    holds only synthetic test rows.
-2. **Replies are gated off.** `REPLY_ENABLED=false` and `RELAY_MUTATIONS_ENABLED=false`, so a
-   real event would produce a `ready` job with a stored reply and no WhatsApp send. Turning
-   either on is an explicit operator decision.
+2. **Mutations are gated off.** `REPLY_ENABLED=false`, `GROUP_TOOL_ENABLED=false` and
+   `RELAY_MUTATIONS_ENABLED=false` (queue and bridge), so a real event would produce a `ready`
+   job with a stored reply and no WhatsApp send, and no group can be created. Turning any on
+   is an explicit operator decision.
 3. **No durable context.** D1 stores one job row per message and no chat history; the prompt is
    the single message text. Long-context answers and follow-ups are not possible yet.
-4. **No tools or media.** The work slice is text-only; there is no tool loop, retrieval, web
-   search or media handling.
+4. **No model-driven tools or media.** The work slice has one explicit `groups.create` route
+   with no caller and no AI integration; there is no tool loop, retrieval, web search or media
+   handling.
 5. **Lossy hop.** The bridge can drop events before the queue accepts them. Retries start
    after acceptance.
 
@@ -261,7 +275,10 @@ Exact account IDs, queue IDs, paths and commands are in the git-ignored
    off.
 2. Review the mutation allowlist and idempotency path, then enable `RELAY_MUTATIONS_ENABLED`
    and `REPLY_ENABLED` for one allowlisted recipient before widening.
-3. Add durable history/search and the second AI turn before expecting useful long-context
+3. Deploy the group tool only with an approved internal caller, then review its input bounds,
+   session handling and idempotency replay before enabling `GROUP_TOOL_ENABLED` and both
+   mutation gates.
+4. Add durable history/search and the second AI turn before expecting useful long-context
    answers.
-4. Re-run the queue smoke test with the queue as the only path, then remove the legacy shadow
+5. Re-run the queue smoke test with the queue as the only path, then remove the legacy shadow
    route and delete the old bridge's auth state.

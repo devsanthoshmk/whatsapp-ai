@@ -20,6 +20,7 @@ export type LogCode =
   | 'session_changed'
   | 'outcome_unknown'
   | 'mutations_disabled'
+  | 'tools_disabled'
   | 'relay_unconfigured'
   | 'relay_unauthorized'
   | 'relay_error'

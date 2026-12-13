@@ -10,8 +10,10 @@ jobs, the AI call and replies through the bridge.
 `src/` is the deployed `chat-assist-work` slice, configured by `wrangler.work.toml`. It is
 internal-only: no route, `workers_dev = false`, reached through the Phase 2 `WORK` service
 binding. It admits live text upserts into D1, makes one pinned Workers AI call, stores the
-reply and stops at `ready` while either reply gate is off. Tools, context, history and media
-are not built.
+reply and stops at `ready` while either reply gate is off. One explicit, gated
+`POST /v1/tools/groups.create` route exists for the bridge's `groups.create`; it has no caller
+binding, is not deployed, and is not an AI tool loop. Context, history and media are not
+built.
 
 `wrangler.toml` retains the old `whatsapp-ai-worker` engine name and a legacy entry point for
 rollback. Do not deploy it from this checkout.
@@ -39,5 +41,8 @@ Before you finish any change here:
   slice. Never put provider keys or bridge tokens in prompts.
 - Keep both reply gates off by default. A reply needs the allowlist, `RELAY_CALLER_KEY`, the
   work Worker's `REPLY_ENABLED` and the queue's `RELAY_MUTATIONS_ENABLED` to agree.
+- Keep `GROUP_TOOL_ENABLED` off by default. Group creation additionally needs the bridge's
+  `RELAY_MUTATIONS_ENABLED`, a session and a stable idempotency key; never widen the tool to
+  other group operations.
 - No secrets or WhatsApp content in logs.
 - Strict TypeScript and the relevant tests before handing back.

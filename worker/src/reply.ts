@@ -1,5 +1,10 @@
 import { MAX_REPLY_CHARS } from './config.ts'
+import {
+  normalizeRelayKey, postToWorkRelay, relayErrorCode,
+} from './relay.ts'
 import type { ServiceFetcher } from './types.ts'
+
+export { deriveCallerToken, deriveWorkToken, normalizeRelayKey } from './relay.ts'
 
 export interface ReplyTarget {
   jid: string
@@ -18,57 +23,6 @@ export interface ReplySender {
   send(target: ReplyTarget): Promise<ReplyResult>
 }
 
-const MAX_RESPONSE_BYTES = 16 * 1024
-const encoder = new TextEncoder()
-
-/** Only these fixed bridge error codes may reach a log field. */
-const RELAY_ERRORS: ReadonlySet<string> = new Set([
-  'whatsapp_unavailable',
-  'session_changed',
-  'session_required',
-  'outcome_unknown',
-  'idempotency_conflict',
-  'idempotency_key_required',
-  'mutations_disabled',
-  'operation_not_allowed',
-  'command_store_full',
-  'link_unavailable',
-  'link_closed',
-  'link_error',
-  'link_timeout',
-  'unauthorized',
-  'invalid_input',
-])
-
-/** The relay accepts only the same 64-hex key the queue Worker already holds. */
-export function normalizeRelayKey(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined
-  const trimmed = value.trim()
-  const unquoted = trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')
-    ? trimmed.slice(1, -1)
-    : trimmed
-  return /^[0-9a-f]{64}$/.test(unquoted) ? unquoted : undefined
-}
-
-function hex(bytes: ArrayBuffer): string {
-  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
-}
-
-export async function deriveCallerToken(secret: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
-  )
-  return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('v1.caller')))
-}
-
-/** Separate proof that the caller is the work Worker, not a read-only relay client. */
-export async function deriveWorkToken(secret: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
-  )
-  return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('v1.work')))
-}
-
 /**
  * Compose the outbound text. Newlines are preserved; other control characters are dropped,
  * blank runs are collapsed and the result is capped. An empty result is a hard failure so a
@@ -79,19 +33,6 @@ export function composeReply(raw: string): string | null {
   const collapsed = normalized.replace(/\n{3,}/g, '\n\n').trim()
   if (!collapsed) return null
   return collapsed.slice(0, MAX_REPLY_CHARS).trim() || null
-}
-
-function errorCode(body: string): string | undefined {
-  try {
-    const parsed: unknown = JSON.parse(body)
-    if (typeof parsed === 'object' && parsed !== null) {
-      const value = (parsed as Record<string, unknown>).error
-      if (typeof value === 'string' && RELAY_ERRORS.has(value)) return value
-    }
-  } catch {
-    // A non-JSON relay body is reported by status only, never logged verbatim.
-  }
-  return undefined
 }
 
 function replyMessageId(body: string): { valid: boolean; messageId: string | null } {
@@ -115,41 +56,6 @@ function replyMessageId(body: string): { valid: boolean; messageId: string | nul
   }
 }
 
-/** Read at most `maxBytes` without buffering an unbounded upstream body. */
-async function readBounded(response: Response, maxBytes: number): Promise<string> {
-  if (!response.body) return ''
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let length = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      const room = maxBytes - length
-      if (room <= 0) {
-        await reader.cancel().catch(() => {})
-        break
-      }
-      const slice = value.byteLength > room ? value.subarray(0, room) : value
-      chunks.push(slice)
-      length += slice.byteLength
-      if (slice.byteLength < value.byteLength) {
-        await reader.cancel().catch(() => {})
-        break
-      }
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  const bytes = new Uint8Array(length)
-  let offset = 0
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return new TextDecoder('utf-8').decode(bytes)
-}
-
 /**
  * One relay call through the queue Worker's private mutation route. The stable
  * `Idempotency-Key` is stored on the job, so a retry after a transient 503 reuses the same
@@ -162,29 +68,16 @@ export function createRelaySender(
   if (!fetcher || !key) return null
   return {
     async send(target) {
-      const [caller, work] = await Promise.all([
-        deriveCallerToken(key),
-        deriveWorkToken(key),
-      ])
-      let response: Response
-      try {
-        response = await fetcher.fetch('https://relay/work/v1/operations/messages.text', {
-          method: 'POST',
-          headers: {
-            authorization: 'Bearer ' + caller,
-            'x-work-caller': work,
-            'content-type': 'application/json',
-            'x-bridge-session-id': target.sessionId,
-            'idempotency-key': target.idempotencyKey,
-          },
-          body: JSON.stringify({ jid: target.jid, text: target.text }),
-        })
-      } catch {
-        return { kind: 'retry', code: 'relay_unreachable' }
-      }
+      const response = await postToWorkRelay(fetcher, key, {
+        path: '/work/v1/operations/messages.text',
+        body: JSON.stringify({ jid: target.jid, text: target.text }),
+        sessionId: target.sessionId,
+        idempotencyKey: target.idempotencyKey,
+      })
+      if (response.kind === 'unreachable') return { kind: 'retry', code: 'relay_unreachable' }
 
-      const body = await readBounded(response, MAX_RESPONSE_BYTES).catch(() => '')
-      const code = errorCode(body)
+      const body = response.body
+      const code = relayErrorCode(body)
       if (response.status === 200) {
         const parsed = replyMessageId(body)
         if (!parsed.valid) return { kind: 'stopped', code: 'outcome_unknown' }

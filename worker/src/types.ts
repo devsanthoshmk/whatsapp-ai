@@ -30,6 +30,7 @@ export interface WorkEnv {
   AI: AiBinding
   RELAY?: ServiceFetcher
   REPLY_ENABLED?: string
+  GROUP_TOOL_ENABLED?: string
   RELAY_CALLER_KEY?: string
   AI_MODEL?: string
   MAX_AI_NEURONS_PER_DAY?: string

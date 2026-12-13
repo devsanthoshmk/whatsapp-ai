@@ -12,6 +12,7 @@ test('defaults are closed and match the documented free-tier budgets', () => {
   assert.equal(config.d1WritesPerDay, 30_000)
   assert.equal(config.jobsPerDay, 200)
   assert.equal(config.replyEnabled, false)
+  assert.equal(config.groupToolEnabled, false)
   assert.equal(config.jidAllowlist.size, 0)
   assert.equal(HARD_AI_NEURONS_PER_DAY, 7000)
   assert.equal(HARD_D1_WRITES_PER_DAY, 30_000)
@@ -57,6 +58,14 @@ test('only the exact lowercase true enables replies', () => {
   assert.equal(readConfig({ REPLY_ENABLED: 'true' }).replyEnabled, true)
   assert.equal(readConfig({ REPLY_ENABLED: '1' }).replyEnabled, false)
   assert.equal(readConfig({ REPLY_ENABLED: 'yes' }).replyEnabled, false)
+})
+
+test('the group tool is independently gated and off by default', () => {
+  assert.equal(readConfig({ GROUP_TOOL_ENABLED: 'true' }).groupToolEnabled, true)
+  assert.equal(readConfig({ GROUP_TOOL_ENABLED: 'TRUE' }).groupToolEnabled, false)
+  assert.equal(readConfig({ GROUP_TOOL_ENABLED: '1' }).groupToolEnabled, false)
+  assert.equal(readConfig({ REPLY_ENABLED: 'true' }).groupToolEnabled, false)
+  assert.equal(readConfig({ GROUP_TOOL_ENABLED: 'true' }).replyEnabled, false)
 })
 
 test('the allowlist is exact, bounded and excludes non-DM chats', () => {

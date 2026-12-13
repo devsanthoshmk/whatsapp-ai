@@ -4,10 +4,10 @@ import { createHmac } from 'node:crypto'
  * Operations the relay may execute. Keep in sync with
  * `worker/queue-test/relay-protocol.ts` and the contract in `docs/bridge.md`.
  *
- * `messages.text` is allowlisted but additionally gated by RELAY_MUTATIONS_ENABLED (default
- * false), so the deployed read-only relay still refuses it until an operator enables the
- * mutation gate on both sides. Media download is deliberately absent so the relay cannot burn
- * the VM egress ledger.
+ * `groups.create` and `messages.text` are allowlisted but additionally gated by
+ * RELAY_MUTATIONS_ENABLED (default false), so the deployed read-only relay refuses both until
+ * an operator enables the mutation gate on both sides. Every other mutation and media download
+ * is deliberately absent so the relay cannot burn the VM egress ledger.
  */
 export const relayOperations: ReadonlySet<string> = new Set([
   'account.blocklist',
@@ -33,6 +33,7 @@ export const relayOperations: ReadonlySet<string> = new Set([
   'contacts.lookup',
   'contacts.picture',
   'contacts.status',
+  'groups.create',
   'groups.invite-code',
   'groups.invite-info',
   'groups.list',
@@ -42,6 +43,7 @@ export const relayOperations: ReadonlySet<string> = new Set([
 ])
 
 export const relayMutationOperations: ReadonlySet<string> = new Set([
+  'groups.create',
   'messages.text',
 ])
 

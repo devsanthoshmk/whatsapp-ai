@@ -13,7 +13,12 @@ test('link token is an HMAC of the labelled purpose and the allowlist is read-on
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.list'), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text', true), true)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.create'), false)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.create', true), true)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.participants', true), false)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.subject', true), false)
   assert.equal(relayRequestAllowed('GET', '/v1/operations/messages.text', true), false)
+  assert.equal(relayRequestAllowed('GET', '/v1/operations/groups.create', true), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.media-download'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/pairing'), false)
   assert.equal(relayRequestAllowed('PUT', '/v1/subscriptions/messages.upsert'), false)
@@ -252,20 +257,31 @@ test('a mutation requires and forwards the idempotency key to the bridge API', a
   assert.equal(calls.length, 0)
 
   const key = 'wa-work-0000000000000001'
-  socket.emit('message', {
-    data: JSON.stringify({
-      type: 'request', id: 'two', method: 'POST',
-      path: '/v1/operations/messages.text', body: '{"jid":"j","text":"t"}',
-      sessionId: 'session-1', idempotencyKey: key,
-    }),
-  })
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(JSON.parse(socket.sent.at(-1) ?? '{}'), {
-    type: 'response', id: 'two', status: 200, body: '{"result":null}',
-  })
-  assert.deepEqual(calls, [{
-    path: '/v1/operations/messages.text',
-    headers: { 'content-type': 'application/json', 'idempotency-key': key },
-  }])
+  for (const [id, operation, body] of [
+    ['two', 'messages.text', '{"jid":"j","text":"t"}'],
+    ['three', 'groups.create', '{"subject":"s","participants":["1@s.whatsapp.net"]}'],
+  ] as const) {
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: 'request', id, method: 'POST',
+        path: '/v1/operations/' + operation, body,
+        sessionId: 'session-1', idempotencyKey: key,
+      }),
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(JSON.parse(socket.sent.at(-1) ?? '{}'), {
+      type: 'response', id, status: 200, body: '{"result":null}',
+    })
+  }
+  assert.deepEqual(calls, [
+    {
+      path: '/v1/operations/messages.text',
+      headers: { 'content-type': 'application/json', 'idempotency-key': key },
+    },
+    {
+      path: '/v1/operations/groups.create',
+      headers: { 'content-type': 'application/json', 'idempotency-key': key },
+    },
+  ])
   link.stop()
 })

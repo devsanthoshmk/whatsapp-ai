@@ -100,12 +100,12 @@ missing script fails the queue deployment.
    `WEBHOOK_SECRET` when only the legacy name is configured. If both are set, they must hold
    different values only when the legacy archive still needs its old key; `/events` and the
    relay always use `WEBHOOK_KEY` first. Never commit a secret.
-4. Keep `RELAY_MUTATIONS_ENABLED = "false"` until a reply is explicitly approved. The
-   `WORK` binding and the gate are separate: the binding enables job creation, the gate
-   enables the named mutation entrypoint. The live script must export
+4. Keep `RELAY_MUTATIONS_ENABLED = "false"` until a reply or group create is explicitly
+   approved. The `WORK` binding and the gate are separate: the binding enables job creation,
+   the gate enables the named mutation entrypoint. The live script must export
    `WorkRelayEntrypoint`; the work Worker's `RELAY` service binding must set
    `entrypoint = "WorkRelayEntrypoint"` (already in `wrangler.work.toml`). Without both, the
-   work Worker cannot send and every reply stays local.
+   work Worker cannot send a reply or create a group.
 5. Verify a signed synthetic batch for each accepted event (`messages.upsert` with `notify`,
    `messages.update`, `messages.delete` in both forms, `messages.reaction` and
    `message-receipt.update`) returns `202` only after queue acceptance and that one receipt
@@ -119,6 +119,8 @@ missing script fails the queue deployment.
 8. Verify `GET /link/v1/status` and one read-only relay operation still work after the deploy.
 9. Verify a live text handoff creates a Phase 3 job. With replies gated off, the job must stop
    at `ready` with a stored reply and no relay call.
+10. With `GROUP_TOOL_ENABLED=false`, `POST /v1/tools/groups.create` through the `WORK` binding
+    must return `403 tools_disabled` and make no relay call.
 
 The receipt table migration is additive and runs on the live Durable Object at first use:
 `event TEXT NOT NULL DEFAULT 'messages.upsert'` and `deliveries INTEGER NOT NULL DEFAULT 1`
@@ -180,7 +182,8 @@ Deploy:
 2. Set `WORK_TEST_JID_ALLOWLIST` to the intended chat JIDs for this deployment. The committed
    value is empty, which processes nothing. For the shadow proof, use one synthetic,
    non-dialable JID such as `000000000000000@s.whatsapp.net`; do not use a real contact.
-3. Keep `REPLY_ENABLED = "false"` until a reply is approved. Deploy:
+3. Keep `REPLY_ENABLED = "false"` and `GROUP_TOOL_ENABLED = "false"` until a reply or group
+   create is approved. Deploy:
 
    ```sh
    npx wrangler deploy -c wrangler.work.toml
@@ -201,8 +204,9 @@ Deploy:
    `/events` returns `503`. The upload must also declare `exports.WorkRelayEntrypoint` together
    with the two Durable Object exports.
 6. Verify the health route through the binding or a queue event:
-   `{ok: true, replyEnabled: false, model: "@cf/ibm-granite/granite-4.0-h-micro",
-   allowlistSize: 1}`. The route is not publicly reachable.
+   `{ok: true, replyEnabled: false, groupToolEnabled: false,
+   model: "@cf/ibm-granite/granite-4.0-h-micro", allowlistSize: 1}`. The route is not publicly
+   reachable.
 7. Send one signed synthetic `messages.upsert` with `type: "notify"` and the allowlisted test
    JID. Expect `202`; the Phase 3 marker is `complete`, exactly one job reaches `ready` with a
    stored reply, and its `reply_state` is `disabled`. A duplicate delivery creates no second
@@ -217,6 +221,13 @@ Turning on a real reply requires **all** of the following: an approved chat in
 queue's webhook secret, `REPLY_ENABLED = "true"` on `chat-assist-work`, and
 `RELAY_MUTATIONS_ENABLED = "true"` on `chat-assist-event-queue`. Both gates are independent;
 either one off keeps the reply local and the job at `ready`.
+
+Group creation is a separate decision. It requires `GROUP_TOOL_ENABLED = "true"` on
+`chat-assist-work`, `RELAY_MUTATIONS_ENABLED = "true"` on both the queue Worker and the bridge,
+`RELAY_CALLER_KEY` on the work Worker, an internal caller for `POST /v1/tools/groups.create`,
+and a current `X-Bridge-Session-Id` plus a fresh idempotency key per intended create. Do not
+enable `GROUP_TOOL_ENABLED` while the tool has no caller or while replies are still being
+validated; the two paths share only the relay credentials and gates.
 
 ## Rollback
 
