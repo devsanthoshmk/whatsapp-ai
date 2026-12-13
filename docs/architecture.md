@@ -62,6 +62,8 @@ contract; it must not import the other phase's internals.
 
 ## Current vs target
 
-The target above is not the current production path. Production still runs the old bridge
-and the old Worker, with the new queue as a metadata-only shadow. See
+The bridge and queue are live: the new bridge is the only WhatsApp socket, and the queue
+Worker accepts five signed events and records receipts. Phase 3 is still missing, so no AI,
+context retrieval or reply runs on Cloudflare; the queue consumer only writes receipts. The
+old AI Worker remains deployed behind the legacy archive shadow. See
 [`status.md`](status.md) for the exact state and blockers.
