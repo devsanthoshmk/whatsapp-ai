@@ -12,6 +12,8 @@ test('link token is an HMAC of the labelled purpose and the allowlist is read-on
   assert.equal(relayRequestAllowed('POST', '/v1/operations/account.privacy'), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.list'), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text'), false)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text', true), true)
+  assert.equal(relayRequestAllowed('GET', '/v1/operations/messages.text', true), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.media-download'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/pairing'), false)
   assert.equal(relayRequestAllowed('PUT', '/v1/subscriptions/messages.upsert'), false)
@@ -190,4 +192,80 @@ test('link retries when a response send throws', async t => {
   assert.deepEqual(link.status(), { connected: false, lastError: 'send_failed' })
   await new Promise(resolve => setTimeout(resolve, 1100))
   assert.equal(sockets.length, 2)
+})
+
+test('a mutation requires and forwards the idempotency key to the bridge API', async t => {
+  const original = (globalThis as { WebSocket?: unknown }).WebSocket
+  const sockets: FakeSocket[] = []
+  class FakeSocket {
+    private readonly listeners = new Map<string, ((event: unknown) => void)[]>()
+    sent: string[] = []
+    constructor(readonly url: string, readonly protocols?: string[]) {
+      sockets.push(this)
+    }
+    addEventListener(type: string, listener: (event: unknown) => void) {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener])
+    }
+    send(data: string) {
+      this.sent.push(data)
+    }
+    close() {}
+    emit(type: string, event: unknown = {}) {
+      for (const listener of this.listeners.get(type) ?? []) listener(event)
+    }
+  }
+  ;(globalThis as { WebSocket?: unknown }).WebSocket = FakeSocket
+  t.after(() => {
+    ;(globalThis as { WebSocket?: unknown }).WebSocket = original
+  })
+
+  const calls: { path: string; headers?: Record<string, string> }[] = []
+  const link = createLink({
+    url: new URL('ws://127.0.0.1:1/link'),
+    secret,
+    status: () => 'open',
+    sessionId: () => 'session-1',
+    mutationsEnabled: true,
+    request: async (path, init) => {
+      calls.push({ path, headers: init.headers })
+      return new Response('{"result":null}', { status: 200 })
+    },
+  })
+  t.after(() => link.stop())
+
+  const socket = sockets[0]
+  socket.emit('open')
+  socket.emit('message', { data: JSON.stringify({ type: 'ready' }) })
+
+  socket.emit('message', {
+    data: JSON.stringify({
+      type: 'request', id: 'one', method: 'POST',
+      path: '/v1/operations/messages.text', body: '{"jid":"j","text":"t"}',
+      sessionId: 'session-1',
+    }),
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(JSON.parse(socket.sent.at(-1) ?? '{}'), {
+    type: 'response', id: 'one', status: 400,
+    body: '{"error":"idempotency_key_required"}',
+  })
+  assert.equal(calls.length, 0)
+
+  const key = 'wa-work-0000000000000001'
+  socket.emit('message', {
+    data: JSON.stringify({
+      type: 'request', id: 'two', method: 'POST',
+      path: '/v1/operations/messages.text', body: '{"jid":"j","text":"t"}',
+      sessionId: 'session-1', idempotencyKey: key,
+    }),
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(JSON.parse(socket.sent.at(-1) ?? '{}'), {
+    type: 'response', id: 'two', status: 200, body: '{"result":null}',
+  })
+  assert.deepEqual(calls, [{
+    path: '/v1/operations/messages.text',
+    headers: { 'content-type': 'application/json', 'idempotency-key': key },
+  }])
+  link.stop()
 })

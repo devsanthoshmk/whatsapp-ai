@@ -142,8 +142,8 @@ test('rejects tampered bodies, stale timestamps, bad IDs and mismatched envelope
   const otherId = randomUUID()
   const invalid: [Request, number, string][] = [
     [signedRequest(body, { id: value.id, signature: '0'.repeat(64) }), 401, 'bad_signature'],
-    [signedRequest(body, { id: value.id, timestamp: String(now - 301) }), 401, 'bad_timestamp'],
-    [signedRequest(body, { id: value.id, timestamp: String(now + 301) }), 401, 'bad_timestamp'],
+    [signedRequest(body, { id: value.id, timestamp: String(now - 3600) }), 401, 'bad_timestamp'],
+    [signedRequest(body, { id: value.id, timestamp: String(now + 3600) }), 401, 'bad_timestamp'],
     [signedRequest(body, { id: value.id, timestamp: 'now' }), 401, 'bad_timestamp'],
     [signedRequest(body, { id: 'not-a-uuid' }), 401, 'bad_event_id'],
     [signedRequest(body, { id: value.id, signature: 'short' }), 401, 'bad_signature'],

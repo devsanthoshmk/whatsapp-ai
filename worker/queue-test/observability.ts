@@ -11,6 +11,7 @@ export interface LogFields {
   status?: number
   attempt?: number
   deliveries?: number
+  jobs?: number
 }
 
 export interface Logger {

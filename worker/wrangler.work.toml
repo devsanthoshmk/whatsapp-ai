@@ -1,0 +1,61 @@
+# Phase 3 work Worker (chat-assist-work).
+#
+# This script has no public route and workers_dev is false: the Phase 2 queue consumer
+# reaches it only through the WORK service binding. Deploy it explicitly with
+#   npx wrangler deploy -c wrangler.work.toml
+# The old whatsapp-ai-worker engine is a separate deployed script; its rollback reference is
+# wrangler.toml in this directory. Never deploy that file from this checkout.
+
+name = "chat-assist-work"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "whatsapp-ai-db"
+database_id = "9e5c1282-3c8f-4429-8e31-b4e9c402c8c3"
+migrations_dir = "migrations"
+
+[ai]
+binding = "AI"
+
+# Reply path reaches the bridge only through the queue Worker's authenticated relay. The
+# binding is internal; no public egress and no bridge bearer token in this script.
+[[services]]
+binding = "RELAY"
+service = "chat-assist-event-queue"
+# Named entrypoint: mutation admission is not routable through the queue Worker's public
+# workers.dev fetch, only through this internal service binding.
+entrypoint = "WorkRelayEntrypoint"
+
+[vars]
+# Fail closed: no reply leaves this Worker until an operator changes both gates.
+REPLY_ENABLED = "false"
+
+AI_MODEL = "@cf/ibm-granite/granite-4.0-h-micro"
+
+# Self-imposed free-tier budgets. AI stays at 70% of the 10,000 neuron/day free ceiling;
+# D1 writes stay at 30% of 100,000/day. Both are hard stops, not alerts.
+MAX_AI_NEURONS_PER_DAY = "7000"
+MAX_D1_WRITES_PER_DAY = "30000"
+MAX_JOBS_PER_DAY = "200"
+
+# Test mode only. Comma-separated exact JIDs. Empty disables every chat, including real ones.
+# The live synthetic proof sets one synthetic JID at deploy time; this file stays empty.
+WORK_TEST_JID_ALLOWLIST = ""
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = false
+
+# Bounded recovery for a stored reply whose runner disappeared. Prompts are never stored, so
+# an interrupted model call is resumed only by queue redelivery. Hourly is 24 requests/day.
+[triggers]
+crons = ["0 * * * *"]

@@ -1,9 +1,13 @@
 import { createHmac } from 'node:crypto'
 
 /**
- * Read-only operations the relay may execute. Keep in sync with
+ * Operations the relay may execute. Keep in sync with
  * `worker/queue-test/relay-protocol.ts` and the contract in `docs/bridge.md`.
- * Media download is deliberately absent so the relay cannot burn the VM egress ledger.
+ *
+ * `messages.text` is allowlisted but additionally gated by RELAY_MUTATIONS_ENABLED (default
+ * false), so the deployed read-only relay still refuses it until an operator enables the
+ * mutation gate on both sides. Media download is deliberately absent so the relay cannot burn
+ * the VM egress ledger.
  */
 export const relayOperations: ReadonlySet<string> = new Set([
   'account.blocklist',
@@ -34,6 +38,11 @@ export const relayOperations: ReadonlySet<string> = new Set([
   'groups.list',
   'groups.metadata',
   'groups.requests',
+  'messages.text',
+])
+
+export const relayMutationOperations: ReadonlySet<string> = new Set([
+  'messages.text',
 ])
 
 export type LinkStatus = { connected: boolean; lastError: string | null }
@@ -42,11 +51,13 @@ export function linkToken(secret: string, purpose: 'hello' | 'caller') {
   return createHmac('sha256', secret).update('v1.' + purpose).digest('hex')
 }
 
-export function relayRequestAllowed(method: string, path: string) {
+export function relayRequestAllowed(method: string, path: string, mutationsEnabled = false) {
   if (method === 'GET' && path === '/v1/status') return true
   if (method !== 'POST') return false
   const match = /^\/v1\/operations\/([a-z0-9.-]+)$/.exec(path)
-  return Boolean(match && relayOperations.has(match[1]))
+  if (!match || !relayOperations.has(match[1])) return false
+  if (relayMutationOperations.has(match[1]) && !mutationsEnabled) return false
+  return true
 }
 
 type SocketEvent = { data?: unknown; code?: number; reason?: string }
@@ -70,12 +81,13 @@ export type ApiRequest = (
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
-export function createLink({ url, secret, status, sessionId, request }: {
+export function createLink({ url, secret, status, sessionId, request, mutationsEnabled = false }: {
   url: URL
   secret: string
   status: () => string
   sessionId: () => string | undefined
   request: ApiRequest
+  mutationsEnabled?: boolean
 }) {
   const hello = linkToken(secret, 'hello')
   const SocketImplementation = (globalThis as { WebSocket?: SocketConstructor }).WebSocket
@@ -113,8 +125,15 @@ export function createLink({ url, secret, status, sessionId, request }: {
     if (typeof frame.id !== 'string' || frame.id.length > 128) return
     const method = typeof frame.method === 'string' ? frame.method : ''
     const path = typeof frame.path === 'string' ? frame.path : ''
-    if (!relayRequestAllowed(method, path)) {
+    if (!relayRequestAllowed(method, path, mutationsEnabled)) {
       sendOn(source, { type: 'response', id: frame.id, status: 403, body: '{"error":"operation_not_allowed"}' })
+      return
+    }
+    const operation = /^\/v1\/operations\/([a-z0-9.-]+)$/.exec(path)?.[1]
+    const mutation = operation !== undefined && relayMutationOperations.has(operation)
+    const idempotencyKey = typeof frame.idempotencyKey === 'string' ? frame.idempotencyKey : ''
+    if (mutation && !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) {
+      sendOn(source, { type: 'response', id: frame.id, status: 400, body: '{"error":"idempotency_key_required"}' })
       return
     }
     const expected = typeof frame.sessionId === 'string' && frame.sessionId.length > 0 &&
@@ -124,7 +143,10 @@ export function createLink({ url, secret, status, sessionId, request }: {
       const response = await request(path, {
         method,
         body,
-        headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+        headers: {
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(mutation ? { 'idempotency-key': idempotencyKey } : {}),
+        },
       }, expected)
       const text = await response.text()
       sendOn(source, { type: 'response', id: frame.id, status: response.status, body: text })

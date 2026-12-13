@@ -13,7 +13,7 @@ No secret values, billing account IDs or WhatsApp content belong in this file.
 | --- | --- | --- |
 | 1. Bridge | GCP `e2-micro`, Debian, Node 22 | `bridge/dist/src/main.js` via systemd |
 | 2. Queue | Cloudflare Workers + Queues + receipt DO | `worker/queue-test/` |
-| 3. Work | Cloudflare Workers + D1/DO/R2 | `worker/` (source not present yet) |
+| 3. Work | Cloudflare Workers + D1 + Workers AI | `worker/src/` via `worker/wrangler.work.toml` |
 
 The VM has IPv6-only external connectivity and no public application port. SSH goes through
 IAP. The bridge HTTP listener binds to `127.0.0.1:8788`. The bridge reaches Cloudflare with
@@ -90,8 +90,9 @@ npm test
 ```
 
 Prototype deployment uses `wrangler.toml`. The live script uses `wrangler.live.toml` and
-requires the service binding to the application Worker, the queue, `QueueReceipts` and
-`BridgeLink`.
+requires the service binding to the application Worker (`chat-assist-work`), the queue,
+`QueueReceipts` and `BridgeLink`. Deploy `chat-assist-work` first: a service binding to a
+missing script fails the queue deployment.
 
 1. Create the event queue and dead-letter queue.
 2. Deploy the Worker with the producer, consumer, receipt DO and relay DO.
@@ -99,17 +100,25 @@ requires the service binding to the application Worker, the queue, `QueueReceipt
    `WEBHOOK_SECRET` when only the legacy name is configured. If both are set, they must hold
    different values only when the legacy archive still needs its old key; `/events` and the
    relay always use `WEBHOOK_KEY` first. Never commit a secret.
-4. Verify a signed synthetic batch for each accepted event (`messages.upsert` with `notify`,
+4. Keep `RELAY_MUTATIONS_ENABLED = "false"` until a reply is explicitly approved. The
+   `WORK` binding and the gate are separate: the binding enables job creation, the gate
+   enables the named mutation entrypoint. The live script must export
+   `WorkRelayEntrypoint`; the work Worker's `RELAY` service binding must set
+   `entrypoint = "WorkRelayEntrypoint"` (already in `wrangler.work.toml`). Without both, the
+   work Worker cannot send and every reply stays local.
+5. Verify a signed synthetic batch for each accepted event (`messages.upsert` with `notify`,
    `messages.update`, `messages.delete` in both forms, `messages.reaction` and
    `message-receipt.update`) returns `202` only after queue acceptance and that one receipt
    carries the matching event name and item count. An exact duplicate must return `202` and
    increment only the delivery counter.
-5. Verify transient failures retry and persistent failures reach the DLQ. Bad shape and unknown
+6. Verify transient failures retry and persistent failures reach the DLQ. Bad shape and unknown
    events must return `400`, bad signatures and stale timestamps `401`, an oversized body
    `413`, and a header/body ID mismatch `400`; none of the rejects enqueue a message.
-6. Keep the legacy `/bridge/v2/archive` route only as a rollback shadow; it is metadata-only
+7. Keep the legacy `/bridge/v2/archive` route only as a rollback shadow; it is metadata-only
    and cannot drive AI.
-7. Verify `GET /link/v1/status` and one read-only relay operation still work after the deploy.
+8. Verify `GET /link/v1/status` and one read-only relay operation still work after the deploy.
+9. Verify a live text handoff creates a Phase 3 job. With replies gated off, the job must stop
+   at `ready` with a stored reply and no relay call.
 
 The receipt table migration is additive and runs on the live Durable Object at first use:
 `event TEXT NOT NULL DEFAULT 'messages.upsert'` and `deliveries INTEGER NOT NULL DEFAULT 1`
@@ -137,20 +146,77 @@ does not offer it, so the two versions cannot be mixed. A mixed pair loses the r
 WhatsApp and `/events` continue. Deploy the bridge and Worker together, or accept a brief relay
 outage; roll both back together. The bridge retries a failed handshake with backoff.
 
-## Phase 3 — application Worker
+## Phase 3 — work Worker
 
-Blocked in this checkout: `worker/wrangler.toml` points at `src/index.ts`, but `worker/src/`
-is absent. Do not deploy or “fix” the config by deleting the entry point.
+`chat-assist-work` is a private Worker. It has no route and `workers_dev = false`; the queue
+consumer reaches it only through the `WORK` service binding. It uses the shared D1 database,
+Workers AI and the hourly recovery cron. No AI provider secret is needed: the model is a
+Workers AI binding from the free catalog.
 
-When the source exists:
+Local checks:
 
-1. Apply D1 migrations in order; back up before `0004_purge_chat_archive.sql`.
-2. Deploy with the queue consumer and the D1/DO/R2 bindings.
-3. Set AI provider keys as Worker secrets. The Phase 3 caller uses
-   `HMAC-SHA-256("v1.caller", WEBHOOK_KEY ?? WEBHOOK_SECRET)` against the queue relay; it does
-   not hold the bridge bearer token. Do not add Access service credentials.
-4. Keep the operation allowlist and per-user/chat authorization in application code.
-5. Verify one duplicate delivery produces one reply, and one `session_changed` stops work.
+```sh
+cd worker
+npm ci
+npm run typecheck
+npm test
+```
+
+Deploy:
+
+1. Apply only the pending additive migration. Do **not** rerun
+   `0004_purge_chat_archive.sql`; it is destructive and already applied.
+
+   ```sh
+   npx wrangler d1 migrations apply whatsapp-ai-db --remote
+   ```
+
+   On the API path, list `d1_migrations`, then execute the unapplied
+   `worker/migrations/0005_work_jobs.sql` and `worker/migrations/0006_work_retention_index.sql`
+   statements as a batch and insert their rows into `d1_migrations`. The first creates
+   `work_envelopes`, `work_jobs`, `work_daily_usage` and `work_meta` plus their indexes; the
+   second adds the retention index on `work_jobs(created_at)`. Neither changes an existing
+   table.
+2. Set `WORK_TEST_JID_ALLOWLIST` to the intended chat JIDs for this deployment. The committed
+   value is empty, which processes nothing. For the shadow proof, use one synthetic,
+   non-dialable JID such as `000000000000000@s.whatsapp.net`; do not use a real contact.
+3. Keep `REPLY_ENABLED = "false"` until a reply is approved. Deploy:
+
+   ```sh
+   npx wrangler deploy -c wrangler.work.toml
+   ```
+
+4. Only when a reply is approved, set the relay caller secret to the **same 64-hex value** as
+   the queue Worker's webhook secret (`WEBHOOK_KEY` or `WEBHOOK_SECRET`):
+
+   ```sh
+   npx wrangler secret put RELAY_CALLER_KEY --name chat-assist-work
+   ```
+
+   The work Worker derives both the public caller token and the purpose-separated
+   `v1.work` token from this value; it never holds the bridge bearer token. A missing or
+   malformed value leaves the job at `ready` / `gate_closed`.
+5. Redeploy the queue Worker with the `WORK` binding and `RELAY_MUTATIONS_ENABLED = "false"`.
+   Keep `keep_bindings = ["secret_text"]` so the webhook secret survives the upload; otherwise
+   `/events` returns `503`. The upload must also declare `exports.WorkRelayEntrypoint` together
+   with the two Durable Object exports.
+6. Verify the health route through the binding or a queue event:
+   `{ok: true, replyEnabled: false, model: "@cf/ibm-granite/granite-4.0-h-micro",
+   allowlistSize: 1}`. The route is not publicly reachable.
+7. Send one signed synthetic `messages.upsert` with `type: "notify"` and the allowlisted test
+   JID. Expect `202`; the Phase 3 marker is `complete`, exactly one job reaches `ready` with a
+   stored reply, and its `reply_state` is `disabled`. A duplicate delivery creates no second
+   job. Check that the bridge received zero new outbound calls and that logs contain no text,
+   JIDs or session IDs.
+8. Check the daily counters: one job, one AI call, ≤25 reserved neurons, one envelope and at
+   most 12 budgeted D1 writes per job plus 4 per envelope (the two-delivery shadow proof
+   measured +22). If any counter is unexpected, stop and re-estimate before widening traffic.
+
+Turning on a real reply requires **all** of the following: an approved chat in
+`WORK_TEST_JID_ALLOWLIST` (the variable is still test-named), `RELAY_CALLER_KEY` set to the
+queue's webhook secret, `REPLY_ENABLED = "true"` on `chat-assist-work`, and
+`RELAY_MUTATIONS_ENABLED = "true"` on `chat-assist-event-queue`. Both gates are independent;
+either one off keeps the reply local and the job at `ready`.
 
 ## Rollback
 
@@ -171,7 +237,13 @@ When the source exists:
   be withdrawn too, route the bridge back to the previous archive URL; the legacy route
   expects the v2 timestamp/signature format, not `/events` headers, so do not point the new
   bridge's `WEBHOOK_URL` at it.
-- App Worker: redeploy the previous version and restore the D1 backup if a migration ran.
+- App Worker: redeploy the previous version and restore the D1 backup if a destructive
+  migration ran. To disable Phase 3 only, first redeploy the queue Worker **without** the
+  `WORK` binding (the consumer returns to receipt-only behavior) and keep it attached until
+  the queue drains; then delete or roll back `chat-assist-work`. `0005_work_jobs.sql` is
+  additive, so the previous engine and the work tables can coexist; no D1 restore is needed.
+  Do not point an old queue consumer at the new receipt RPC shape, and do not remove the
+  binding while handoffs are still retrying.
 - Never replay delayed commands into a later linked session.
 - After a rollback, reboot once and confirm the intended unit, the guard and the cutoff marker
   all come back in the expected state.
@@ -201,10 +273,14 @@ Budget math:
   one-minute poll alone is 1,440/day.
 - **Durable Objects:** an always-on 128 MB object is about 11,059 GB-s/day, 85% of the 13,000
   free duration. Use the WebSocket Hibernation API; never pin an idle object.
-- **D1:** 100,000 writes/day is the first limit to hit under chat volume. Batch writes; move
-  history to R2 or a bounded cache if it grows.
-- **Workers AI:** 10,000 neurons/day. One large answer can consume a visible share; check the
-  model's neuron cost before enabling it.
+- **D1:** 100,000 writes/day is the first limit to hit under chat volume. The Phase 3 slice
+  self-caps at 30,000 writes/day and budgets 12 writes per job; 200 jobs/day is about 2,400
+  writes before envelope markers and retention. Batch writes; move history to R2 or a bounded
+  cache if it grows.
+- **Workers AI:** 10,000 neurons/day. The Phase 3 slice caps at 7,000, reserves 25 neurons
+  per call and allows at most 200 jobs/day (≤5,000 reserved). A measured granite call at the
+  slice's input/output caps is about 3–4 neurons. Check the model's neuron cost before
+  enabling it or raising any cap.
 - **GCP:** 1 GB/month egress. The installed guard enforces 700 MiB app plus 32 MiB SSH; that
   is the hard cutoff, not the 70% line. Until the billing unit is confirmed, treat 1 GB as the
   smaller decimal reading (668 MiB at 70%), so the app's working share is 636 MiB after the
@@ -248,3 +324,25 @@ before widening the subscription set. The egress guard and the 70% rule both app
 the lower one.
 
 If a change cannot be shown to stay inside these numbers, stop and escalate before deploying.
+
+### Phase 3 work slice (2026-12-13)
+
+The work Worker is internal, so it adds no public fetch traffic. At the 200-job/day cap:
+
+| Resource | Estimate | Free ceiling / self-cap |
+| --- | --- | --- |
+| Workers requests | ~200 handoffs + 24 cron + health checks | <1% of 100,000/day |
+| Queue operations | unchanged (~3 per small delivery) | shared Phase 2 budget |
+| D1 writes | ~5,200/day (12/job + 4/envelope + retention ≤2,000) | ~5% of 100,000; ~17% of the 30,000 self-cap |
+| D1 reads | ~6,000/day | <1% of 5M |
+| Workers AI | ≤5,000 reserved; ~700 measured | 50% of 10,000 free; 7,000 self-cap |
+| Durable Objects | 0 new | — |
+| R2 | 0 | — |
+| D1 storage | ~6 MB at 200 jobs/day × 30 days | <1% of 5 GB |
+| Logs | ~2–4 lines/event; ~2 MB/day at 500 events | <1% of 0.5 GB/day |
+| GCP egress | unchanged by Phase 3 | existing bridge budget |
+
+The slice's caps are themselves at or below the platform 70% lines: 7,000 neurons is 70% of
+the 10,000 free neurons, 30,000 D1 writes is 30% of the 100,000 free writes, and 200 jobs/day
+is a self-imposed volume cap. Hitting any cap stops the slice; re-estimate and escalate
+before raising one.

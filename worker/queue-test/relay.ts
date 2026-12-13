@@ -1,12 +1,14 @@
 import { DurableObject } from 'cloudflare:workers'
 import {
   CALL_TIMEOUT_MS, HELLO_TIMEOUT_MS, MAX_CALL_BODY_BYTES, MAX_CALL_RESPONSE_BYTES, MAX_PENDING_CALLS,
-  isRecord, linkToken, normalizeSecret, relayRequestAllowed, safeEqual, validRelayStatus,
+  isRecord, linkToken, normalizeSecret, relayMutationOperations, relayMutationsEnabled,
+  relayRequestAllowed, safeEqual, validIdempotencyKey, validRelayStatus,
 } from './relay-protocol.ts'
 
 export interface LinkEnv {
   WEBHOOK_KEY?: string
   WEBHOOK_SECRET?: string
+  RELAY_MUTATIONS_ENABLED?: string
 }
 
 type Attachment = {
@@ -119,7 +121,10 @@ export class BridgeLink extends DurableObject<LinkEnv> {
       return json({ error: 'invalid_json' }, 400)
     }
     if (!isRecord(input) || typeof input.method !== 'string' || typeof input.path !== 'string' ||
-      input.path.length > 128 || !relayRequestAllowed(input.method, input.path)) {
+      input.path.length > 128 ||
+      !relayRequestAllowed(
+        input.method, input.path, relayMutationsEnabled(this.env.RELAY_MUTATIONS_ENABLED),
+      )) {
       return json({ error: 'operation_not_allowed' }, 403)
     }
     if (input.body !== undefined && input.body !== null &&
@@ -133,6 +138,14 @@ export class BridgeLink extends DurableObject<LinkEnv> {
     if (input.method === 'POST' && input.path.startsWith('/v1/operations/') &&
       (typeof input.sessionId !== 'string' || input.sessionId.length === 0)) {
       return json({ error: 'session_required' }, 428)
+    }
+    const operation = /^\/v1\/operations\/([a-z0-9.-]+)$/.exec(input.path)?.[1]
+    const mutation = operation !== undefined && relayMutationOperations.has(operation)
+    if (mutation && !validIdempotencyKey(input.idempotencyKey)) {
+      return json({ error: 'idempotency_key_required' }, 400)
+    }
+    if (!mutation && input.idempotencyKey !== undefined && input.idempotencyKey !== null) {
+      return json({ error: 'invalid_input' }, 400)
     }
 
     const socket = this.authenticated()[0]
@@ -156,6 +169,7 @@ export class BridgeLink extends DurableObject<LinkEnv> {
         path: input.path,
         body: typeof input.body === 'string' ? input.body : null,
         sessionId: input.sessionId,
+        idempotencyKey: mutation ? input.idempotencyKey : null,
       }))
     } catch {
       const pending = this.pending.get(id)

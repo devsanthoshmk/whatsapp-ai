@@ -1,135 +1,298 @@
-# Phase 3 — Worker / Durable Object work
+# Phase 3 — Work Worker
 
-**Read when:** building the queue consumer, AI loop, context retrieval, durable state or the
-reply path.
+**Read when:** building the queue consumer handoff, AI call, durable job state or the reply
+path.
 **Source of truth:** this page for the Phase 3 contract; [`status.md`](status.md) for what is
-currently deployed; [`bridge.md`](bridge.md) for the bridge API; [`queue.md`](queue.md) for
-intake and retries.
+deployed; [`bridge.md`](bridge.md) for the bridge API; [`queue.md`](queue.md) for intake,
+retries and the handoff sender.
 
-## Target loop
+## Implemented slice (2026-12-13)
+
+The first production-shaped slice is a separate Worker, `chat-assist-work`, in `worker/src`.
+It has **no public route** and `workers_dev = false`; the only caller is the Phase 2 consumer
+through a `WORK` service binding.
 
 ```text
-Queue event
-  → validate + deduplicate
-  → resolve session and trigger policy
-  → load durable settings/context
-  → ask the bridge for more context when needed
-  → run AI with bounded tools
-  → compose reply
-  → send through the bridge with session + idempotency
-  → persist the effect
-  → acknowledge the queue message
+Phase 2 consumer
+  → durable receipt
+  → WORK service binding POST /v1/handoff (normalized text envelope)
+  → D1 admission: work_envelopes + work_jobs, unique per session + message key
+  → one Workers AI call per job (pinned free model, no tool loop)
+  → compose and store the reply
+  → gated POST through the relay → bridge → WhatsApp
+  → Phase 2 acks only when the handoff accepted and every owned job is stable
 ```
 
-The consumer must be safe under redelivery, reordering and a bridge relink.
+What this slice deliberately does **not** do: tools, context retrieval, history, media, a
+conversation loop, or effects for events other than live text upserts. Those remain the target
+contract below and are not built yet.
 
-## Required components
+## Handoff contract
 
-### 1. Queue consumer
+Phase 2 sends a normalized envelope; it is a strict subset of the signed queue envelope.
 
-- Accept the event shape from [`queue.md`](queue.md); reject or dead-letter malformed input.
-- Deduplicate by envelope ID **and** by session + WhatsApp message key.
-- Distinguish live `notify` from appended history and `fromMe` messages.
-- Apply per-chat policy: DM trigger, group sender allowlist, mode/tone, rate limits, daily
-  spend caps.
-- Acknowledge only after the durable job/effect exists.
-- Bound retries; dead-letter poison events; never retry a permanent validation failure.
+```json
+{
+  "version": 1,
+  "envelopeId": "uuid",
+  "event": "messages.upsert",
+  "receivedAt": 1760000000000,
+  "sessionId": "session-id",
+  "itemCount": 2,
+  "items": [
+    {
+      "key": {
+        "id": "message-id", "remoteJid": "chat@s.whatsapp.net", "fromMe": false,
+        "participant": null, "participantAlt": null, "remoteJidAlt": null
+      },
+      "kind": "text",
+      "text": "bounded text",
+      "timestamp": 1760000000
+    }
+  ]
+}
+```
 
-### 2. Durable state
+| Rule | Value |
+| --- | --- |
+| Version | exactly `1` |
+| Envelope ID | lowercase UUID grammar (v4-shaped; chunk IDs are derived deterministically by Phase 2) |
+| Event | one of the five Phase 2 events; only `messages.upsert` carries items in this slice |
+| Session | non-empty, at most 128 characters, or `null` |
+| Items | at most **5** per envelope; `itemCount` at most 1,000 |
+| Item text | at most **2,000** characters; `kind` is `text` or `unsupported` |
+| Message key | `id` plus nullable `remoteJid`, `fromMe`, `participant`, `participantAlt`, `remoteJidAlt`; unknown keys rejected |
+| Body | at most **64 KiB**, read with a streaming cap |
 
-Use D1 for settings, job state and short-lived conversation memory. Use a Durable Object when
-you need per-chat ordering, leases or a retained event log.
+A large `messages.upsert` is split by Phase 2 into chunks of five items and at most 60 KiB of
+encoded JSON per chunk. Chunk 0 keeps the original envelope ID; later chunk IDs are a
+UUID-shaped SHA-256 of `<original-id>:chunk:<index>`, so a retry or redelivery produces the
+same IDs and the Phase 3 marker deduplicates them. The `itemCount` on each chunk is the number
+of items in that chunk, not the original batch size. A delivery is bounded to at most **8
+chunks / 40 items**; a larger upsert is rejected as `too_many_items` before any chunk is sent,
+so there is no partial admission or stranded sibling. The consumer retries that delivery and
+the broker dead-letters it after the final attempt.
 
-- The Phase 3 schema is in `worker/migrations/`.
-- `0004_purge_chat_archive.sql` clears old chat archives; D1 is not currently a chat store.
-- Store outbound message IDs and idempotency keys with the effect.
-- If using a DO, advance checkpoints only over a contiguous prefix of completed effects and
-  use compare-and-set against the expected previous checkpoint.
-- A queue redelivery must find the existing effect and acknowledge without sending again.
+`POST /v1/handoff` returns JSON `{accepted, created, duplicates, skipped, states, code?,
+retryable?}`. Phase 2 acknowledges the queue message only for HTTP 2xx with `accepted: true`.
+A non-2xx, an unreadable body, `accepted: false` or a missing binding is a retryable handoff
+(outside the tested local path, a missing binding falls back to receipt-only behavior). The
+handoff is not a second queue: it is one bounded fetch under the same queue delivery.
 
-### 3. Bridge client
+## Admission and effect identity
 
-The Worker calls the bridge; the browser never does.
+D1 tables (additive migrations `0005_work_jobs.sql` and `0006_work_retention_index.sql`):
 
-- Use the queue Worker's relay routes (`GET /link/v1/status`, `POST
-  /link/v1/operations/<name>`) with `Authorization: Bearer HMAC-SHA-256("v1.caller",
-  WEBHOOK_KEY ?? WEBHOOK_SECRET)`. This caller token is a bearer credential, not the bridge
-  operator token; keep it inside the Phase 3 Worker and never in the browser. The current
-  deployment derives it from the webhook key, so rotating that key also rotates relay access;
-  a separate caller key is the next hardening step.
-- The relay is currently read-only. Replies and other mutations need a reviewed allowlist with
-  idempotency and session checks before Phase 3 can send through it.
-- Keep an explicit operation allowlist; do not build an unrestricted proxy. The catalog is in
-  [`reference/bridge-operations.md`](reference/bridge-operations.md).
-- Send `X-Bridge-Session-Id` on every operation. Bind queued work to the session captured
-  when the work was created.
-- Send a stable `Idempotency-Key` for every mutation; reuse it only with an identical body.
-- Treat `409 session_changed` as “reconcile, do not execute”.
-- Treat `502 outcome_unknown` as indeterminate; reconcile before retrying.
-- Retry `503 whatsapp_unavailable` with the same key and backoff.
-- Never log tokens, phone numbers, QR/code challenges or message content.
+| Table | Purpose |
+| --- | --- |
+| `work_envelopes` | One marker per envelope: event, item count, admission state, created/duplicate/skipped counts, reject code, timestamps |
+| `work_jobs` | One row per effect: session, full message key, job state, AI/usage fields, reply text and reply idempotency key |
+| `work_daily_usage` | Daily jobs, AI calls/neurons, replies, rejects and estimated D1 writes |
+| `work_meta` | Small maintenance key/value row (last retention purge) |
 
-### 4. Context retrieval
+- The envelope marker starts `pending` and becomes `complete` only after every item has been
+  considered. A crash before or during admission is resumed by the next delivery; a completed
+  marker suppresses a second admission.
+- `work_jobs` has `UNIQUE (session_id, effect_key)`. `effect_key` is SHA-256 over the session
+  and the **full** message key (`remoteJid`, `fromMe`, `id`, `participant` and LID aliases).
+  A new envelope ID that re-emits the same WhatsApp message therefore makes no second job.
+- A replay returns the stored envelope job states, `duplicates: 1` and never calls the model
+  or relay again.
+- If an old envelope is redelivered while some rows still exist from a partial admission, the
+  remaining items are inserted and the marker is completed. Existing rows are not duplicated.
+- Jobs and complete envelope markers older than **30 days** are purged in bounded batches
+  (`PURGE_LIMIT = 2,000`) by the handoff path or the hourly cron; an abandoned `pending` marker
+  is purged after one day. That is four times the documented 500-events/day operating point, so
+  normal intake stays below cleanup; a sustained abnormal burst of chunked envelopes can leave a
+  backlog for a later purge, and the shared daily D1 budget stops new admission before the
+  backlog can grow without a write backstop. The actual cost is the number of rows deleted, not
+  the limit. The delete count and the marker are charged to the daily D1-write estimate after
+  the fact, so cleanup cannot be mistaken for free work.
+- An existing effect is recognized before its job write budget is reserved, so a new envelope
+  that re-emits a known message costs only the envelope marker.
+- A chunk failure does not stop the remaining chunks; the delivery retries and every admitted
+  chunk replays its stored outcome.
 
-The bridge is a gateway, not an archive.
+## Eligibility
 
-- `messages.history` requests older messages on demand (up to 25) and requires
-  `messaging-history.set` to be subscribed. It is best effort and needs a linked phone.
-- `groups.metadata`, `groups.list`, `contacts.lookup`, `contacts.status`, `contacts.business`
-  and `contacts.picture` provide live metadata.
-- `messages.media-download` returns a bounded payload (about 192 KiB) for cached messages;
-  larger media must be fetched from the CDN with the descriptor and media key.
-- The bridge keeps only 256 recent messages for protocol lookup. Long-context answers need a
-  Cloudflare-side history store (D1/R2) or explicit on-demand history, with retention and
-  access rules.
-- Do not copy WhatsApp content into logs or analytics.
+Only a live text message in an ordinary DM or group can become work:
 
-### 5. AI and tools
+- `fromMe: true` is skipped (`from_me`).
+- Non-text content, an empty text after trimming, status/broadcast/newsletter chats and any
+  chat outside the allowlist are skipped (`non_text`, `unsupported_chat`,
+  `chat_not_allowlisted`). Phase 2 still sends them as `unsupported` items so the envelope
+  marker accounts for them.
+- The allowlist is exact and fail-closed; an empty value processes nothing. Only
+  `@s.whatsapp.net` and `@g.us` JIDs are accepted, at most 20 entries.
+- `WORK_TEST_JID_ALLOWLIST` is the only allowlist. The committed value is empty; a deploy may
+  set one synthetic, non-dialable JID for the live proof.
+- A missing session is skipped as `session_missing`; it is not executed.
+- The allowlist is checked again before a resumed job calls AI or the relay, so narrowing it
+  in configuration stops later work.
 
-- Keep the model loop bounded (steps, tokens, time) and enforce daily free-tier caps.
-- Tools must be server-side and allowlisted. The previous engine's useful shape:
-  `get_chat`, `search_web`, current time/timezone, group/call metadata; plus media/audio when
-  enabled.
-- Never put provider keys or bridge tokens in prompts, client code or logs.
-- If a tool needs WhatsApp data, call the bridge; do not open a second socket.
-- Record which tools ran and the neuron/usage estimate for cost control.
+## Job lifecycle
 
-### 6. Reply through the bridge
+| State | Meaning |
+| --- | --- |
+| `admitted` | Durable; not yet claimed |
+| `running` | Claimed with a run token and a 60-second lease |
+| `ready` | Reply stored; the reply path is disabled/gate-closed, or a transient reply failure is waiting for a redelivery |
+| `replied` | The relay returned a valid success body; message ID stored when present |
+| `failed` | Model/prompt failure; retryable while attempts remain |
+| `rejected` | Permanent policy/budget rejection (`daily_ai_cap`, allowlist, etc.) |
+| `reconcile` | Ambiguous or conflict outcome (session changed, unknown outcome, idempotency conflict, auth/relay failure); never auto-resent |
 
-- Send via `POST /v1/operations/messages.text` (or another allowlisted operation) with
-  `X-Bridge-Session-Id` and `Idempotency-Key`.
-- Store the returned message key and the idempotency key with the job.
-- On redelivery, replay the stored result instead of sending again.
-- Check receipts/events when delivery confirmation matters; HTTP 200 only means the bridge
-  completed the call.
-- A relink invalidates old session commands; do not replay them into the new session.
+- `MAX_JOB_ATTEMPTS = 2`; each claim increments `attempts` and sets a new run token.
+- A live run token keeps ownership through the send. Only a claim older than `JOB_LEASE_MS`
+  (60 seconds) can be reclaimed, and only while attempts remain.
+- An hourly cron (`0 * * * *`) finishes stored replies whose runner disappeared and finalizes
+  stale claims, including an expired `ready` lease with no attempts left. It never calls AI,
+  because prompts are not stored. Running claims are left alone for two leases
+  (`RECOVERY_STALE_MS`) before recovery touches them.
+- A handoff is accepted only when every owned job is in a stable state. A still-running or
+  retryable job returns `accepted: false`, so the queue redelivers instead of losing work.
+  `ready` with a stored reply and no run token is stable when the reply path is disabled,
+  gate-closed, or its bounded attempts are exhausted.
 
-### 7. Media
+## AI call
 
-- Small media: bridge `messages.media-download` with a cache key.
-- Larger media: download from WhatsApp CDN using the descriptor and media key; store in R2
-  only if needed, with a retention limit.
-- Verify MACs, bound bytes and time, and never trust a remote URL from message content.
+- Model: `@cf/ibm-granite/granite-4.0-h-micro`, pinned in `ALLOWED_MODELS`. An unknown
+  `AI_MODEL` falls back to this model; paid models cannot be selected by configuration.
+- One bounded call per job and **no tool loop**. System prompt plus the bounded user text.
+  Input is capped at 2,000 characters, output at 256 tokens, temperature 0.4, timeout 10
+  seconds.
+- Reply text is normalized (CRLF to LF, control characters removed, blank runs collapsed) and
+  capped at **1,000** characters. An empty reply fails the job rather than storing nothing.
+- Granite rates used for estimation: **1,542 neurons/million input tokens, 10,158
+  neurons/million output tokens**. A conservative **25-neuron reservation** is charged before
+  each call and recorded in `work_daily_usage`; measured token usage is stored on the job.
+- No provider key is needed or stored; Workers AI uses the account binding. Prompts, replies,
+  JIDs and message IDs never reach logs.
 
-## Current state
+## Reply path
 
-Phase 3 source is absent from this checkout, so the contract below is not implemented. See
-[`status.md`](status.md) for what is deployed and which parts are missing.
+The Worker reaches the bridge only through the Phase 2 relay's **private** work route. It is a
+named service-binding entrypoint, `WorkRelayEntrypoint`; the queue Worker's public fetch only
+routes `/link` and returns `404` for `/work`, so a public URL cannot reach mutation admission
+even with a copied token. The public `/link/v1/operations/*` route stays read-only.
+
+```text
+POST /work/v1/operations/messages.text        (Service binding RELAY)
+  authorization: Bearer HMAC-SHA-256("v1.caller", RELAY_CALLER_KEY)
+  x-work-caller: HMAC-SHA-256("v1.work", RELAY_CALLER_KEY)
+  x-bridge-session-id: <session captured with the job>
+  idempotency-key: wa-work-<job-id>           (stored on the job, reused on every attempt)
+  {"jid": "<chat>", "text": "<reply>"}
+```
+
+The relay requires the work token, its own `RELAY_MUTATIONS_ENABLED` gate, a session header
+and a valid idempotency key. It forwards the same `Idempotency-Key` through the `BridgeLink`
+Durable Object to the bridge, which validates it again before `messages.text`.
+
+| Reply result | Job outcome |
+| --- | --- |
+| `200` with a JSON body containing `result` (message ID or null) | `replied`; store the ID |
+| `200` with a malformed body | `reconcile` / `outcome_unknown` — never assume sent |
+| `503` / `429` | Up to 2 relay attempts in the run with the same key, then `ready` / `retryable`; a later redelivery may run again while job attempts remain |
+| `403 mutations_disabled` | `ready` / `gate_closed` |
+| `403` other | `reconcile` / `operation_not_allowed` |
+| `401` | `reconcile` / `relay_unauthorized` |
+| `409 session_changed`, `outcome_unknown`, `idempotency_conflict` | `reconcile`; do not resend |
+| `409` other | `reconcile` / `relay_conflict` |
+| `502` / `504` | `reconcile` / `outcome_unknown` |
+| other status | `reconcile` / `relay_<status>` |
+
+Gates and defaults:
+
+- `REPLY_ENABLED = "false"` in `wrangler.work.toml`. While false, a job stores its reply and
+  stops at `ready` / `disabled`; no relay request is made.
+- `RELAY_MUTATIONS_ENABLED = "false"` in the queue Worker. While false, the named work
+  entrypoint returns `403 mutations_disabled` and the public `/link` route denies mutations
+  regardless.
+- A missing or malformed `RELAY_CALLER_KEY` (must be the same 64-hex value as the queue
+  Worker's webhook secret) makes the sender `null`; the job stops at `ready` /
+  `gate_closed` with `relay_unconfigured`.
+- A `409 session_changed` is a stop, not a retry. A relink invalidates old session commands.
+
+## Budgets and free tier
+
+Self-imposed caps are hard stops, checked before the spend:
+
+| Budget | Cap | Basis |
+| --- | --- | --- |
+| AI neurons/day | **7,000** | 70% of the 10,000 free neurons/day |
+| AI call reservation | **25 neurons** | Conservative; typical granite call is about 3–4 neurons |
+| D1 writes/day | **30,000** | 30% of the 100,000 free writes/day |
+| D1 write budget/job | **12** | Covers insert, claim, finish, usage and index writes; actual is about 8 |
+| D1 write budget/envelope | **4** | Marker, completion and usage counter |
+| Jobs/day | **200** | Keeps AI reservation at 5,000 neurons/day (50% of free) |
+
+An invalid or non-numeric cap fails closed to **0**, not to the default. A zero D1 cap stops
+before the envelope marker; a zero AI cap admits the job and rejects it before the model.
+At 70% of any platform ceiling, stop and re-estimate instead of raising a cap.
+
+Worst-case daily estimate at the 200-job cap:
+
+| Resource | Estimate | Share of free ceiling |
+| --- | --- | --- |
+| Workers requests | ~200–320 handoffs + 24 cron + health checks | <1% of 100,000 |
+| Queue operations | unchanged Phase 2 path (~3 per small delivery) | with 500 events/day, ~15% of 10,000 |
+| D1 writes | ~5,200 (budgeted 12/job + 4/envelope + retention ≤2,000) | ~5% of 100,000; ~17% of the 30,000 cap |
+| D1 reads | ~6,000 | <1% of 5M |
+| Workers AI | ≤5,000 reserved, ~700 measured at typical size | 50% reserved of 10,000; 70% stop respected |
+| Durable Objects | 0 new (D1 + cron only) | — |
+| R2 | 0 | — |
+| D1 storage | ~6 MB at 200 jobs/day × 30 days | <1% of 5 GB |
+| Logs | ~2–4 allowlisted lines per event; ~2 MB/day at 500 events | <1% of 0.5 GB/day |
+| GCP | unchanged bridge traffic | existing budget applies |
+
+The 10 ms CPU/request free limit is not threatened by this slice: the CPU work is JSON
+validation and SQL statement construction; model and relay waits do not consume CPU.
+
+## Logging
+
+One structured JSON line per outcome, with an allowlist of scalar fields: `at`, `name`,
+`items`, `bytes`, `code`, `status`, `attempt`, `state`, `created`, `skipped`, `jobs`,
+`neurons`. No session IDs, JIDs, message IDs, text, prompts, tokens or exception text.
+`invocation_logs = false` keeps Workers Logs on the free plan (0.5 GB/day hard stop).
 
 ## Acceptance tests
 
-- Duplicate queue delivery produces one durable effect and one reply.
-- A different envelope ID for the same WhatsApp message still deduplicates by message key.
-- A transient bridge `503` retries with the same idempotency key.
-- A `409 session_changed` stops execution and records the work for reconciliation.
-- A poison event reaches the dead-letter queue without blocking the batch.
-- A restart preserves job state and does not resend a completed reply.
-- No secret, phone number, QR payload or message content appears in logs.
-- Daily caps reject work cleanly before spending over the free tier.
+Covered by `worker/test/*.test.ts` and the Phase 2 suite:
+
+- A successful handoff creates one job, stores the reply and replies once.
+- A transient relay `503` retries with the same idempotency key; a `409 session_changed`
+  stops as `reconcile` and is not resent.
+- A replayed envelope returns the stored result and makes no model or relay call.
+- A duplicate envelope creates no second job; a new envelope with the same message key also
+  creates no second job.
+- Admission resumes after a crash before the first insert and after a partial batch.
+- An existing effect is recognized before write-budget reservation; the second envelope costs
+  only its marker.
+- The hourly recovery finishes a stored reply and finalizes an exhausted `ready` lease.
+- Retention purges old jobs, complete markers and abandoned pending markers, and charges the
+  deletes to the daily estimate.
+- Chunks are packed by encoded bytes as well as item count; a delivery over 40 items or 8
+  chunks is rejected before any handoff.
+- The public fetch does not route `/work`; mutation admission exists only on the named
+  service-binding entrypoint.
+- Daily AI and D1 caps fail closed before overage; invalid caps fail closed to zero.
+- Non-text, from-me, unsupported and non-allowlisted items never become jobs.
+- Logs carry counts and fixed codes only.
+
+## Not built yet
+
+- Event-specific effects for `messages.update`, `delete`, `reaction` and receipts. They are
+  recorded as envelope markers and acknowledged; they do not mutate jobs.
+- Context retrieval, conversation memory, tools, media and long-context history.
+- A real-chat allowlist workflow. The only allowlist variable is still the test allowlist,
+  committed empty.
+- Automatic reconciliation of `reconcile` rows and delivery receipts.
+- Reply delivery confirmation beyond the bridge's `200` and stored message ID.
 
 ## Boundaries
 
 - No AI, chat archive or search on the bridge.
-- No second WhatsApp socket on Cloudflare.
-- No direct browser access to the bridge.
-- No paid resource without explicit approval.
+- No second WhatsApp socket on Cloudflare; replies use the same bridge.
+- No direct browser access to the bridge or this Worker.
+- No paid resource or paid model without explicit approval.

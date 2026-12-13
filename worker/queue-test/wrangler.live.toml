@@ -9,6 +9,20 @@ preview_urls = false
 binding = "ORIGINAL_WORKER"
 service = "whatsapp-ai-worker"
 
+# Phase 3 handoff. The queue consumer calls the work Worker after the durable receipt and
+# acks only when the handoff succeeds. Remove this binding to fall back to receipt-only.
+[[services]]
+binding = "WORK"
+service = "chat-assist-work"
+
+[vars]
+# Keep the relay read-only. The work Worker's own REPLY_ENABLED is a second gate; both must
+# be explicitly enabled before any message leaves the bridge.
+RELAY_MUTATIONS_ENABLED = "false"
+
+# The queue Worker exposes its mutation relay only as the named `WorkRelayEntrypoint`; its
+# default fetch routes `/link` and returns 404 for `/work`. The work Worker's RELAY binding
+# names that entrypoint, so no public URL can reach a mutation.
 [[queues.producers]]
 binding = "WHATSAPP_EVENTS"
 queue = "chat-assist-whatsapp-events"

@@ -6,11 +6,13 @@ import type {
 } from './receipts.ts'
 import type { QueueBytes } from './events.ts'
 import { acceptWebhook } from './webhook.ts'
+import { createWorkClient } from './work-client.ts'
 
 interface Env {
   WEBHOOK_KEY?: string
   WHATSAPP_EVENTS: Queue<Uint8Array<ArrayBuffer>>
   RECEIPTS: DurableObjectNamespace<QueueReceipts>
+  WORK?: Fetcher
 }
 
 export class QueueReceipts extends DurableObject<Env> {
@@ -63,6 +65,10 @@ export default {
   },
 
   async queue(batch, env) {
-    await consumeMessages(batch.messages, env.RECEIPTS.getByName('queue-test'))
+    await consumeMessages(
+      batch.messages,
+      env.RECEIPTS.getByName('queue-test'),
+      createWorkClient(env.WORK),
+    )
   },
 } satisfies ExportedHandler<Env, QueueBytes>

@@ -1,8 +1,11 @@
-# Phase 3 placeholder. `src/index.ts` is not in this checkout.
-# Do not deploy from this tree until worker/src exists.
+# ROLLBACK REFERENCE ONLY — the deployed whatsapp-ai-worker (old AI engine).
+#
+# Its source is not in this checkout, and `main` deliberately points at a file that does not
+# exist so a plain `wrangler deploy` in this directory fails instead of overwriting the live
+# old engine with the Phase 3 work Worker. The Phase 3 script is `wrangler.work.toml`.
 # See docs/status.md and docs/worker.md.
 name = "whatsapp-ai-worker"
-main = "src/index.ts"
+main = "legacy/whatsapp-ai-worker.ts"
 compatibility_date = "2025-04-01"
 workers_dev = true
 

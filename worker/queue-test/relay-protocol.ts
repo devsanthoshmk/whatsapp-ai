@@ -1,8 +1,12 @@
 const encoder = new TextEncoder()
 
 /**
- * Read-only operations the relay may execute. Keep in sync with
- * `bridge/src/link.ts` and the contract in `docs/bridge.md`.
+ * Operations the relay may execute. Keep in sync with `bridge/src/link.ts` and the contract
+ * in `docs/bridge.md`.
+ *
+ * `messages.text` is the only mutation. It is allowlisted but additionally gated by
+ * RELAY_MUTATIONS_ENABLED (default false), both here and in the bridge, so a read-only
+ * deployment still refuses it.
  */
 export const relayOperations: ReadonlySet<string> = new Set([
   'account.blocklist',
@@ -33,7 +37,17 @@ export const relayOperations: ReadonlySet<string> = new Set([
   'groups.list',
   'groups.metadata',
   'groups.requests',
+  'messages.text',
 ])
+
+/** Mutations require the separate gate, even though they are allowlisted. */
+export const relayMutationOperations: ReadonlySet<string> = new Set([
+  'messages.text',
+])
+
+export function relayMutationsEnabled(value: string | undefined): boolean {
+  return value === 'true'
+}
 
 export const MAX_PENDING_CALLS = 4
 export const CALL_TIMEOUT_MS = 20000
@@ -67,6 +81,22 @@ export async function linkToken(secret: string, purpose: 'hello' | 'caller') {
   return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('v1.' + purpose)))
 }
 
+/**
+ * The work Worker proves itself with a purpose-separated token. The public caller bearer is
+ * read-only, so holding it never authorizes a mutation even when the queue gate is open.
+ */
+export async function workToken(secret: string) {
+  const key = await crypto.subtle.importKey(
+    'raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  )
+  return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('v1.work')))
+}
+
+/** The bridge accepts the same idempotency key format the queue Worker forwards. */
+export function validIdempotencyKey(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(value)
+}
+
 export function safeEqual(left: string, right: string) {
   if (left.length !== right.length) return false
   let difference = 0
@@ -76,11 +106,26 @@ export function safeEqual(left: string, right: string) {
   return difference === 0
 }
 
-export function relayRequestAllowed(method: string, path: string) {
+/**
+ * The public relay surface is `/link` only. `/work` is served by a named entrypoint that a
+ * service binding can reach and a workers.dev URL cannot, so a mutation is never routable
+ * through the public fetch even before the HMAC and gate checks run.
+ */
+export function publicOperationName(path: string): string | null {
+  return /^\/link\/v1\/operations\/([a-z0-9.-]+)$/.exec(path)?.[1] ?? null
+}
+
+export function workOperationName(path: string): string | null {
+  return /^\/work\/v1\/operations\/([a-z0-9.-]+)$/.exec(path)?.[1] ?? null
+}
+
+export function relayRequestAllowed(method: string, path: string, mutationsEnabled = false) {
   if (method === 'GET' && path === '/v1/status') return true
   if (method !== 'POST') return false
   const match = /^\/v1\/operations\/([a-z0-9.-]+)$/.exec(path)
-  return Boolean(match && relayOperations.has(match[1]))
+  if (!match || !relayOperations.has(match[1])) return false
+  if (relayMutationOperations.has(match[1]) && !mutationsEnabled) return false
+  return true
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

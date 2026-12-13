@@ -14,7 +14,8 @@ Bridge (Phase 1)
   → Queue
   → consumer Worker
       → durable receipt in the receipt Durable Object
-      → ack, retry or dead-letter
+      → normalise and hand the event to Phase 3 over the WORK service binding
+      → ack only when Phase 3 durably owns the job (or no binding exists)
 ```
 
 The queue is the first durable owner. The bridge may drop an event before the queue accepts
@@ -104,11 +105,16 @@ The consumer is event-agnostic:
 1. Parse the queue bytes with the same validator as intake.
 2. Compute SHA-256 over the exact queue bytes.
 3. Ask the receipt Durable Object to record `{id, digest, event, itemCount}`.
-4. Ack only after the durable call returns `recorded` or `duplicate`. Retry `conflict`.
-5. Retry a failed receipt write or a malformed queue body. After the fourth attempt the
-   broker moves the message to the dead-letter queue; log `event_retry_exhausted` but do not
-   claim the transfer happened.
-6. Do no AI, tool, media or reply work. That is Phase 3.
+4. After the durable receipt, normalise the event and hand it to Phase 3 over the optional
+   `WORK` service binding (see [Phase 3 handoff](#phase-3-handoff)). A missing binding keeps
+   the previous receipt-only behavior.
+5. Ack only when the receipt is `recorded`/`duplicate` **and** every handoff chunk reports
+   `accepted: true`. Retry a receipt conflict, a malformed body, a failed receipt write or a
+   failed/unaccepted handoff. A `work_incomplete` handoff asks the broker for a 30-second
+   delay, because a live job lease can be holding the work.
+6. After the fourth attempt the broker moves the message to the dead-letter queue; log
+   `event_retry_exhausted` but do not claim the transfer happened.
+7. Do no AI, tool, media or reply work. That is Phase 3.
 
 `MAX_DELIVERY_ATTEMPTS = 4` matches the deployed `max_retries = 3` (one initial attempt plus
 three retries); a unit test keeps the constant and all three Wrangler configs in sync. Batch
@@ -157,6 +163,7 @@ IDs, JIDs, message content, headers, tokens or exception text.
 | `event_delivered` | Receipt recorded. |
 | `event_duplicate` | Same digest under a retained ID. |
 | `event_conflict` / `receipt_failed` | Retryable consumer outcomes. |
+| `work_handoff_failed` | The normalized handoff was rejected or the work Worker was unreachable; the queue message is retried. Carries only a fixed code and status. |
 | `event_retry_exhausted` | Final attempt; the broker is expected to move it to the DLQ. |
 | `queue_message_invalid` | Queue bytes failed validation. |
 
@@ -170,18 +177,40 @@ stop is about 350,000 log events/day. Current synthetic volume is a few MB/day. 
 account's observability usage before traffic approaches that stop line, and lower
 `head_sampling_rate` rather than accepting dropped or overage logs.
 
-## Phase 3 handoff (documented, not implemented)
+## Phase 3 handoff (implemented 2026-12-13)
 
 - The only queue is `chat-assist-whatsapp-events`. Cloudflare Queues allows **one consumer
-  Worker per queue**, so Phase 3 must extend or replace this Worker's `queue()` handler. Do
-  not create a second queue, a second consumer or a new cost-adding service binding.
-- Phase 2 creates no D1 history and no event log. Its only durable artifact is the 1,000-row
-  receipt table, which is a bounded redelivery guard and not a work queue.
+  Worker per queue**, so Phase 2's `queue()` handler performs the handoff itself after the
+  durable receipt. There is no second queue, second consumer or extra queue operation.
+- Phase 2 creates the normalized envelope in `handoff.ts`:
+  - `version`, original `envelopeId`, event, `receivedAt`, `sessionId`, `itemCount` and items.
+  - Items carry the full WhatsApp key, `kind: "text" | "unsupported"`, text capped at 2,000
+    characters and the message timestamp.
+  - An upsert is split into chunks of at most **5 items and 60 KiB** of encoded JSON. Chunk 0
+    keeps the original ID; later chunks use a deterministic UUID-shaped SHA-256 of
+    `<id>:chunk:<index>`, so a retry produces the same IDs and Phase 3's envelope marker
+    deduplicates them. A delivery is bounded to **8 chunks / 40 items**; a larger upsert is
+    rejected as `too_many_items` before any chunk is sent, so no sibling is stranded.
+  - A non-upsert event or an ineligible item is sent with no items (or `unsupported`), so the
+    envelope marker still accounts for the delivery. No media, history or credentials cross.
+  - The encoded envelope is capped at 60 KiB; a single item that cannot fit is a permanent
+    handoff failure.
+- The work client posts to the internal `/v1/handoff` path over the `WORK` service binding,
+  with a 25-second timeout, a 60 KiB request cap and an 8 KiB response cap. Only a fixed
+  allowlist of codes may reach a log line.
+- The consumer acks only after every chunk returns HTTP 2xx with `accepted: true`. A non-2xx,
+  an unreadable body, `accepted: false` or an unreachable Worker is retried; after the broker
+  limit it reaches the DLQ. A failed chunk does not stop later chunks: all chunks are attempted,
+  the failure is recorded once, and the whole delivery retries. Already-admitted chunks replay
+  their stored outcome, so the retry is idempotent. A payload validation failure
+  (`invalid_shape`/`too_large`) is still a retry, not a silent drop; the same bytes will fail
+  again and dead-letter.
+- With no `WORK` binding, the consumer keeps today's receipt-only behavior and returns the
+  same `recorded`/`duplicate` result.
 - Phase 3 deduplicates effects, not envelopes. A redelivery of one state transition must be a
-  no-op; a later, distinct transition must not be swallowed by envelope-level dedup. Use an
-  event-specific effect identity:
-  - `messages.upsert`: session + full message key. Insert once; a newer `messageTimestamp`
-    replaces content, an older one does not.
+  no-op; a later, distinct transition must not be swallowed by envelope-level dedup. This
+  slice implements the `messages.upsert` effect only: `session + full message key`. The other
+  event identities below remain the target contract.
   - `messages.update`: session + key + the update's own timestamp/version. Successive edits
     are ordered states (latest wins), not one deduplicated upsert.
   - `messages.delete`: session + key. The all-by-JID form has no message key, so apply a
@@ -195,11 +224,12 @@ account's observability usage before traffic approaches that stop line, and lowe
   The full message key is `key.remoteJid`, `key.fromMe`, `key.id`, `key.participant` and the
   LID alias fields when present. Do not use a single `session + key + event name` key: it
   would collapse repeated edits, reaction toggles and per-recipient receipts.
-- A missing or stale session must be reconciled, not executed. The legacy archive shadow
-  omits `sessionId`, carries a deterministic v8 ID and has no message content; Phase 3 must
-  not treat it as live work.
+- A missing or stale session is reconciled, not executed. The legacy archive shadow omits
+  `sessionId`, carries a deterministic v8 ID and has no message content; Phase 3 records the
+  envelope and skips it as `session_missing`.
 - Envelope receipts only deduplicate an exact redelivery while the ID is inside the 1,000-row
-  window. Phase 3 must still be idempotent for a new envelope ID carrying the same effect.
+  window. The Phase 3 job table is the effect-level guard for a new envelope ID carrying the
+  same message.
 
 ## Fault behavior
 
@@ -210,10 +240,15 @@ Covered by unit tests in `worker/queue-test/*.test.ts`:
 | Bad signature, stale timestamp, malformed ID, header/body mismatch, oversized body | `401` / `401` / `401` / `400` / `413`; nothing enqueued |
 | Unknown event or invalid event shape | `400`; nothing enqueued |
 | Forbidden nested media, history or credential material | `400`; nothing enqueued |
-| Exact duplicate delivery | `202`; one retained receipt; duplicate acknowledged and counted |
+| Exact duplicate delivery | `202`; one retained receipt; duplicate acknowledged and counted; one handoff |
 | Conflicting bytes under a retained ID | Retried on each attempt, then expected in the DLQ |
 | Receipt write failure | Retried; fourth attempt logs exhaustion |
 | Malformed queue body | Retried without downstream work; fourth attempt logs exhaustion |
+| Work handoff returns non-2xx or `accepted: false` | Queue message retried; no ack until Phase 3 durably owns the job |
+| Work Worker unreachable / binding missing | Unreachable is retryable and dead-letters; a missing binding keeps receipt-only behavior |
+| Oversized or invalid handoff envelope | Retried as a handoff failure, then dead-lettered; no partial admission |
+| Chunked upsert (6–40 items) | Each chunk has a stable ID and fits 60 KiB; a retry is one envelope, not duplicate jobs |
+| Upsert over 40 items or 8 chunks | Rejected as `too_many_items` before any handoff, then dead-lettered |
 | Batch with one failed item | Siblings still recorded and acknowledged |
 | SQLite file closed and reopened | Receipt and duplicate/conflict behavior survives |
 | Legacy upsert-only table | Additively migrated; old row and old RPC shape still work |
@@ -254,6 +289,11 @@ The deployed `chat-assist-event-queue` serves:
 | `GET /receipts/:id` | Authenticated, content-free receipt lookup. |
 | `POST /bridge/v2/archive` | Legacy rollback shadow; metadata-only. |
 
+The mutation surface is **not** on this public fetch. It is a named entrypoint,
+`WorkRelayEntrypoint`, reachable only through the Phase 3 `RELAY` service binding. `POST
+/work/v1/operations/messages.text` on the workers.dev URL returns `404`; the entrypoint then
+requires the work token, mutation gate, session and idempotency key.
+
 Callers authenticate with `Authorization: Bearer HMAC-SHA-256("v1.caller", WEBHOOK_KEY ??
 WEBHOOK_SECRET)`. The bridge's `LINK_URL` opens the WSS at `/link`; the hello token is offered
 as the `v1.hello.<hmac>` subprotocol and checked before the relay allocates a socket.
@@ -261,6 +301,13 @@ Operations must send `X-Bridge-Session-Id`; the relay forwards it unchanged so a
 gets `409 session_changed`. Missing session returns `428`. The relay caps four pending calls,
 times out at 20 seconds, rejects responses over 300 KiB and binds each pending call to the
 socket that received it.
+
+The mutation entrypoint is not a wider public surface. It additionally requires
+`x-work-caller: HMAC-SHA-256("v1.work", secret)`, a valid `Idempotency-Key` (16–128 characters
+from the safe alphabet), and `RELAY_MUTATIONS_ENABLED === "true"`. The public `/link` path
+denies any mutation even when the gate is on. The relay protocol forwards the same
+`Idempotency-Key` to the bridge link frame; the bridge validates it before calling the
+operation.
 
 ## Limits and cost
 
@@ -274,7 +321,14 @@ small delivery uses write + read + delete. Budget roughly:
 before retries, dead-letter and other workloads. The 70% stop line is about **2,333 small
 deliveries/day** or **1,166 two-block deliveries/day**. At 500 small events/day the queue
 uses about 1,500 operations (15%), one Worker fetch and one consumer batch per event, one DO
-request, and well under 1 MB of DO storage. Keep the account on Workers Free for a zero-cost
+request, and well under 1 MB of DO storage.
+
+The Phase 3 handoff adds **no queue operation**: it is one service-binding fetch inside the
+existing consumer delivery. It adds one `chat-assist-work` Worker request per chunk (one per
+envelope up to five items and at most eight chunks per delivery), one D1 job write per effect
+and, when replies are enabled, one relay request per send attempt. The worst-case Phase 3
+estimate is in [`worker.md`](worker.md#budgets-and-free-tier): ~5,200 D1 writes/day and ≤5,000
+reserved AI neurons/day at the 200-job cap. Keep the account on Workers Free for a zero-cost
 rollout and verify current limits at rollout.
 
 ## Local run
@@ -318,10 +372,19 @@ first, or unprocessed events sit in the queue until retention expires. Already-q
 events that reach an old consumer dead-letter rather than being recorded. See
 [`deployment.md`](deployment.md).
 
+To disable Phase 3 without rolling back the queue code, redeploy the queue Worker with the
+`WORK` binding removed. The consumer returns to receipt-only behavior; `chat-assist-work` and
+its additive D1 tables can be left in place or removed. Do not remove the binding after the
+queue has started retrying handoffs without draining it: keep the consumer attached until the
+queue settles, or those messages will exhaust their retries.
+
 ## Gaps
 
 - `connection.update` and every event outside the five above are rejected.
-- The consumer does no AI, tools, context, media or reply work.
-- No effect-level idempotency yet; the receipt DO deduplicates envelopes only, within 1,000
-  rows.
+- Phase 3 creates jobs only for live text upserts. Updates, deletes, reactions and receipts
+  are recorded as envelope markers and acknowledged but do not change job state.
+- No AI tools, context retrieval, conversation memory, media or long-context history.
+- No real-chat allowlist workflow; the committed allowlist is empty and replies are gated off.
+- No automatic reconciliation of `reconcile` jobs or delivery confirmation beyond the bridge
+  200 response.
 - The bridge → queue hop is lossy.

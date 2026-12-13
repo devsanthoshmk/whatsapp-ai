@@ -332,6 +332,7 @@ if (token) {
       secret: webhookSecret,
       status: () => state,
       sessionId: () => store.sessionId(),
+      mutationsEnabled: process.env.RELAY_MUTATIONS_ENABLED === 'true',
       request: async (path, init, expected) => {
         return app.request(path, {
           ...init,
