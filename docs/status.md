@@ -58,8 +58,10 @@ to arrive; none has been observed since linking.
 
 On 2026-12-14, queue version `415048a6-e9d8-481c-bba4-bdd2de9d83bc` was verified
 serving 100% of traffic. Its deployed code accepts empty optional message-key
-identity fields and normalizes them to `null` at handoff (`7a9be0f`). A real
-WhatsApp inbound delivery after the fix has not been verified.
+identity fields and normalizes them to `null` at handoff (`7a9be0f`). At 07:52 UTC,
+a signed synthetic `messages.update` with empty `participant` and `remoteJidAlt`
+fields returned `202`; its durable receipt recorded one item and one delivery.
+Phase 3 handoff and real WhatsApp inbound delivery were not verified by that check.
 
 ### Phase 1 — bridge
 
