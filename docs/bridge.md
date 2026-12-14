@@ -58,8 +58,10 @@ set, or without `WEBHOOK_URL`, fails instead of silently widening. A fresh bridg
 
 `RELAY_MUTATIONS_ENABLED` is the bridge's own relay mutation gate and defaults to false. While
 false, the outbound link refuses both allowlisted mutations even when the queue's gate is on.
-Turning it on exposes only `messages.text` and `groups.create`; every other mutation, media
-download and pairing stays on the loopback bearer API.
+A request for one of those known mutations is then `403 mutations_disabled`; an operation
+outside the allowlist is `403 operation_not_allowed`. Turning it on exposes only
+`messages.text` and `groups.create`; every other mutation, media download and pairing stays on
+the loopback bearer API.
 
 ## Worker contract
 
@@ -156,10 +158,11 @@ The relay may call `GET /v1/status`, the read-only operations listed in
 mutations: `messages.text` and `groups.create`. Both mutations also require the bridge gate
 `RELAY_MUTATIONS_ENABLED=true`, an `Idempotency-Key` and `X-Bridge-Session-Id`; only the queue
 Worker's named `WorkRelayEntrypoint` supplies them, and its own `RELAY_MUTATIONS_ENABLED` gate
-must be on too. Every other mutation, media download, pairing and subscription change is not
-exposed. Operations carry `X-Bridge-Session-Id`; the relay forwards the caller's expected
-session unchanged, so a call queued before a relink fails with `409 session_changed` instead
-of reading the new account.
+must be on too. A disabled gate on either side reports `mutations_disabled`; an operation
+outside the allowlist reports `operation_not_allowed`. Every other mutation, media download,
+pairing and subscription change is not exposed. Operations carry `X-Bridge-Session-Id`; the
+relay forwards the caller's expected session unchanged, so a call queued before a relink fails
+with `409 session_changed` instead of reading the new account.
 At most four calls are pending, each times out after 20 seconds, and a response over 300 KiB
 is rejected. Reconnect backoff is 1–30 seconds; a handshake error, socket error, send failure
 or missing `ready` frame schedules another attempt. A relay outage does not stop the WhatsApp

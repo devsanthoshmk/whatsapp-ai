@@ -57,6 +57,7 @@ export interface DailyUsageRow {
   replies_sent: number
   rejected: number
   d1_writes_est: number
+  group_tools: number
   updated_at: number
 }
 
@@ -205,6 +206,28 @@ export async function noteJobCreated(db: WorkDb, day: string, now: number): Prom
       jobs_created = jobs_created + 1,
       updated_at = excluded.updated_at
   `).bind(day, now).run()
+}
+
+/**
+ * Reserve one private group-tool attempt against the UTC day's hard cap. The conditional
+ * upsert is a single D1 write, so concurrent attempts cannot both pass the last slot. The
+ * write is charged to the shared D1 estimate, but only the tool cap can reject here; a tool
+ * call adds one write, far below the D1 ceiling even when the cap is exhausted.
+ */
+export async function reserveGroupTool(
+  db: WorkDb, day: string, now: number, maxPerDay: number,
+): Promise<boolean> {
+  const result = await db.prepare(`
+    INSERT INTO work_daily_usage (day_utc, group_tools, d1_writes_est, updated_at)
+    SELECT ?, 1, 1, ?
+    WHERE ? >= 1
+    ON CONFLICT(day_utc) DO UPDATE SET
+      group_tools = group_tools + 1,
+      d1_writes_est = d1_writes_est + 1,
+      updated_at = excluded.updated_at
+    WHERE group_tools < ?
+  `).bind(day, now, maxPerDay, maxPerDay).run()
+  return changed(result)
 }
 
 /** Count writes that are deliberately not admission-gated, such as retention deletes. */

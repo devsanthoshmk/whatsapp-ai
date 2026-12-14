@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  DEFAULT_MODEL, HARD_AI_NEURONS_PER_DAY, HARD_D1_WRITES_PER_DAY, HARD_JOBS_PER_DAY,
-  parseAllowlist, readConfig, utcDay,
+  DEFAULT_MODEL, HARD_AI_NEURONS_PER_DAY, HARD_D1_WRITES_PER_DAY, HARD_GROUP_TOOLS_PER_DAY,
+  HARD_JOBS_PER_DAY, parseAllowlist, readConfig, utcDay,
 } from '../src/config.ts'
 
 test('defaults are closed and match the documented free-tier budgets', () => {
@@ -11,12 +11,14 @@ test('defaults are closed and match the documented free-tier budgets', () => {
   assert.equal(config.aiNeuronsPerDay, 7000)
   assert.equal(config.d1WritesPerDay, 30_000)
   assert.equal(config.jobsPerDay, 200)
+  assert.equal(config.groupToolsPerDay, 50)
   assert.equal(config.replyEnabled, false)
   assert.equal(config.groupToolEnabled, false)
   assert.equal(config.jidAllowlist.size, 0)
   assert.equal(HARD_AI_NEURONS_PER_DAY, 7000)
   assert.equal(HARD_D1_WRITES_PER_DAY, 30_000)
   assert.equal(HARD_JOBS_PER_DAY, 200)
+  assert.equal(HARD_GROUP_TOOLS_PER_DAY, 50)
 })
 
 test('a configured ceiling can only lower a hard cap, never raise it', () => {
@@ -24,19 +26,23 @@ test('a configured ceiling can only lower a hard cap, never raise it', () => {
     MAX_AI_NEURONS_PER_DAY: '25',
     MAX_D1_WRITES_PER_DAY: '15',
     MAX_JOBS_PER_DAY: '3',
+    MAX_GROUP_TOOLS_PER_DAY: '2',
   })
   assert.equal(lowered.aiNeuronsPerDay, 25)
   assert.equal(lowered.d1WritesPerDay, 15)
   assert.equal(lowered.jobsPerDay, 3)
+  assert.equal(lowered.groupToolsPerDay, 2)
 
   const raised = readConfig({
     MAX_AI_NEURONS_PER_DAY: '999999',
     MAX_D1_WRITES_PER_DAY: '999999',
     MAX_JOBS_PER_DAY: '999999',
+    MAX_GROUP_TOOLS_PER_DAY: '999999',
   })
   assert.equal(raised.aiNeuronsPerDay, HARD_AI_NEURONS_PER_DAY)
   assert.equal(raised.d1WritesPerDay, HARD_D1_WRITES_PER_DAY)
   assert.equal(raised.jobsPerDay, HARD_JOBS_PER_DAY)
+  assert.equal(raised.groupToolsPerDay, HARD_GROUP_TOOLS_PER_DAY)
 })
 
 test('invalid caps fail closed to zero and reply values default off', () => {
@@ -44,12 +50,14 @@ test('invalid caps fail closed to zero and reply values default off', () => {
     MAX_AI_NEURONS_PER_DAY: '-5',
     MAX_D1_WRITES_PER_DAY: 'lots',
     MAX_JOBS_PER_DAY: '3.5',
+    MAX_GROUP_TOOLS_PER_DAY: 'many',
     REPLY_ENABLED: 'TRUE',
     AI_MODEL: '   ',
   })
   assert.equal(config.aiNeuronsPerDay, 0)
   assert.equal(config.d1WritesPerDay, 0)
   assert.equal(config.jobsPerDay, 0)
+  assert.equal(config.groupToolsPerDay, 0)
   assert.equal(config.replyEnabled, false)
   assert.equal(config.model, DEFAULT_MODEL)
 })

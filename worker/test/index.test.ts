@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { utcDay } from '../src/config.ts'
 import worker from '../src/index.ts'
+import { readUsage } from '../src/repository.ts'
 import type { ServiceFetcher, WorkEnv } from '../src/types.ts'
+import { sqliteDb } from './support.ts'
 
 const KEY = 'a'.repeat(64)
 const PARTICIPANT = '111111111111@s.whatsapp.net'
@@ -25,7 +28,7 @@ function fetcher(respond: (request: Request) => Response | Promise<Response>): S
 
 function env(overrides: Partial<WorkEnv> = {}): WorkEnv {
   return {
-    DB: {} as WorkEnv['DB'],
+    DB: sqliteDb().db,
     AI: {} as WorkEnv['AI'],
     ...overrides,
   }
@@ -78,6 +81,61 @@ test('rejects the wrong method, a missing session and a malformed idempotency ke
   const badKey = await call(request(validBody, { 'idempotency-key': 'short' }), target)
   assert.equal(badKey.status, 400)
   assert.deepEqual(await badKey.json(), { ok: false, code: 'idempotency_key_required' })
+})
+
+test('requires a JSON body and charges a hard daily tool cap before the relay', async () => {
+  const { db } = sqliteDb()
+  let calls = 0
+  const relay = fetcher(() => {
+    calls += 1
+    return new Response(JSON.stringify({ result: { id: GROUP } }), { status: 200 })
+  })
+  const target = env({
+    DB: db,
+    GROUP_TOOL_ENABLED: 'true',
+    RELAY: relay,
+    RELAY_CALLER_KEY: KEY,
+    MAX_GROUP_TOOLS_PER_DAY: '1',
+  })
+
+  const notJson = await call(request(validBody, { 'content-type': 'text/plain' }), target)
+  assert.equal(notJson.status, 415)
+  assert.deepEqual(await notJson.json(), { ok: false, code: 'json_required' })
+  assert.equal(calls, 0)
+
+  const first = await call(request(validBody), target)
+  assert.equal(first.status, 200)
+  assert.equal(calls, 1)
+
+  const second = await call(
+    request(validBody, { 'idempotency-key': 'wa-work-group-0000002' }), target,
+  )
+  assert.equal(second.status, 429)
+  assert.deepEqual(await second.json(), { ok: false, code: 'daily_group_tool_cap' })
+  assert.equal(calls, 1)
+
+  const usage = await readUsage(db, utcDay(Date.now()))
+  assert.equal(usage?.group_tools, 1)
+  assert.equal(usage?.d1_writes_est, 1)
+})
+
+test('a missing tool-usage schema fails closed without a relay call', async () => {
+  const relay = fetcher(() => new Response('{}'))
+  const response = await call(request(validBody), env({
+    DB: {
+      prepare() {
+        throw new Error('no such table')
+      },
+    } as unknown as WorkEnv['DB'],
+    GROUP_TOOL_ENABLED: 'true',
+    RELAY: relay,
+    RELAY_CALLER_KEY: KEY,
+  }))
+  assert.equal(response.status, 503)
+  assert.deepEqual(await response.json(), {
+    ok: false, code: 'schema_missing', retryable: true,
+  })
+  assert.equal(relay.requests.length, 0)
 })
 
 test('rejects widened or malformed bodies before the relay', async () => {
@@ -183,5 +241,6 @@ test('the health route reports the group tool gate explicitly', async () => {
   const body = await response.json() as Record<string, unknown>
   assert.equal(body.ok, true)
   assert.equal(body.groupToolEnabled, true)
+  assert.equal(body.groupToolsPerDay, 50)
   assert.equal(body.replyEnabled, false)
 })

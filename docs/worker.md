@@ -83,13 +83,14 @@ handoff is not a second queue: it is one bounded fetch under the same queue deli
 
 ## Admission and effect identity
 
-D1 tables (additive migrations `0005_work_jobs.sql` and `0006_work_retention_index.sql`):
+D1 tables (additive migrations `0005_work_jobs.sql`, `0006_work_retention_index.sql` and
+`0007_group_tool_usage.sql`):
 
 | Table | Purpose |
 | --- | --- |
 | `work_envelopes` | One marker per envelope: event, item count, admission state, created/duplicate/skipped counts, reject code, timestamps |
 | `work_jobs` | One row per effect: session, full message key, job state, AI/usage fields, reply text and reply idempotency key |
-| `work_daily_usage` | Daily jobs, AI calls/neurons, replies, rejects and estimated D1 writes |
+| `work_daily_usage` | Daily jobs, AI calls/neurons, replies, rejects, group-tool attempts and estimated D1 writes |
 | `work_meta` | Small maintenance key/value row (last retention purge) |
 
 - The envelope marker starts `pending` and becomes `complete` only after every item has been
@@ -219,8 +220,9 @@ Gates and defaults:
 ## Group creation tool (`groups.create`)
 
 One internal route, `POST /v1/tools/groups.create`, forwards to the queue's private mutation
-entrypoint, which calls the bridge's existing `groups.create`. It is tools-only: no model call,
-no D1 write and no job change. Because this Worker has no route and `workers_dev = false`, the
+entrypoint, which calls the bridge's existing `groups.create`. It is tools-only: no model call
+and no job change. Each attempt reserves one row in `work_daily_usage` before the relay, so the
+route has a hard daily cap. Because this Worker has no route and `workers_dev = false`, the
 route is reachable only through an internal service binding; no binding calls it yet, and the
 public `/link` relay never routes it.
 
@@ -248,11 +250,13 @@ participant grammar/count and history mode.
 | Tool route gate closed | `403 tools_disabled` |
 | Missing/oversized session | `428 session_required` / `400 invalid_input` |
 | Missing/malformed idempotency key | `400 idempotency_key_required` |
-| Invalid input | `400 invalid_input`; malformed JSON `400 invalid_json`; oversized body `413 body_too_large` |
+| Invalid input | `400 invalid_input`; malformed JSON `400 invalid_json`; oversized body `413 body_too_large`; non-JSON `Content-Type` `415 json_required` |
+| Daily tool cap spent | `429 daily_group_tool_cap`; the rejected attempt consumes no slot |
 | Relay `503` / `429` | `503` with `retryable: true`; the caller retries with the same key |
 | `409 session_changed`, `outcome_unknown`, `idempotency_conflict` | `409`; stop, do not create again |
 | `502` / `504` upstream | `502 outcome_unknown` |
 | Missing relay binding or malformed `RELAY_CALLER_KEY` | `503 relay_unconfigured` |
+| Missing usage schema or D1 failure | `503 schema_missing`, `retryable: true`; no relay call |
 
 Gates and guarantees:
 
@@ -262,6 +266,11 @@ Gates and guarantees:
   the bridge's `RELAY_MUTATIONS_ENABLED = "true"`. The bridge also enforces the session and the
   idempotency receipt, so a retry with the same key replays a completed create instead of
   creating a second group.
+- `MAX_GROUP_TOOLS_PER_DAY` defaults to the hard self-cap of **50** and can only be lowered.
+  One attempt is reserved with a conditional D1 upsert before the relay; malformed input,
+  a closed gate and an unconfigured relay are rejected first, but a relay attempt that fails
+  or replays still consumes its slot. An invalid value or `0` fails closed with
+  `429 daily_group_tool_cap`.
 - The tool never picks participants or a subject itself; a caller supplies them explicitly.
 
 ## Budgets and free tier
@@ -276,6 +285,7 @@ Self-imposed caps are hard stops, checked before the spend:
 | D1 write budget/job | **12** | Covers insert, claim, finish, usage and index writes; actual is about 8 |
 | D1 write budget/envelope | **4** | Marker, completion and usage counter |
 | Jobs/day | **200** | Keeps AI reservation at 5,000 neurons/day (50% of free) |
+| Group tool attempts/day | **50** | Bounds internal Workers, queue, DO and bridge calls; one D1 usage write each |
 
 An invalid or non-numeric cap fails closed to **0**, not to the default. A zero D1 cap stops
 before the envelope marker; a zero AI cap admits the job and rejects it before the model.
@@ -285,9 +295,9 @@ Worst-case daily estimate at the 200-job cap:
 
 | Resource | Estimate | Share of free ceiling |
 | --- | --- | --- |
-| Workers requests | ~200–320 handoffs + 24 cron + health checks; +2 per group tool call | <1% of 100,000 |
+| Workers requests | ~200–320 handoffs + 24 cron + health checks; +2 per group tool call (≤100/day) | <1% of 100,000 |
 | Queue operations | unchanged Phase 2 path (~3 per small delivery) | with 500 events/day, ~15% of 10,000 |
-| D1 writes | ~5,200 (budgeted 12/job + 4/envelope + retention ≤2,000); group tool 0 | ~5% of 100,000; ~17% of the 30,000 cap |
+| D1 writes | ~5,200 (budgeted 12/job + 4/envelope + retention ≤2,000); ≤50 group-tool usage writes | ~5% of 100,000; ~17% of the 30,000 cap |
 | D1 reads | ~6,000 | <1% of 5M |
 | Workers AI | ≤5,000 reserved, ~700 measured at typical size; group tool 0 | 50% reserved of 10,000; 70% stop respected |
 | Durable Objects | 0 new (D1 + cron only) | — |
@@ -296,10 +306,11 @@ Worst-case daily estimate at the 200-job cap:
 | Logs | ~2–4 allowlisted lines per event; +1 per group tool call | <1% of 0.5 GB/day |
 | GCP | unchanged bridge traffic; one `groups.create` per tool call | existing budget applies |
 
-The group creation tool adds no queue operation, model call or D1 row: one internal Worker
-request plus one private relay request per explicit invocation. It has no daily counter and
-relies on being unreachable from a public URL plus the three independent gates; keep it off
-until an approved caller and an operating limit exist.
+The group creation tool adds no queue operation and no model call. At its 50/day cap it adds
+at most 100 internal Worker requests, one private relay request and one D1 usage write per
+attempt, and at most one GCP bridge call per relay attempt. The route is also unreachable from
+a public URL and needs the three independent gates; keep it off until an approved caller
+exists.
 
 The 10 ms CPU/request free limit is not threatened by this slice: the CPU work is JSON
 validation and SQL statement construction; model and relay waits do not consume CPU.
@@ -334,6 +345,9 @@ Covered by `worker/test/*.test.ts` and the Phase 2 suite:
   service-binding entrypoint.
 - The group tool is off by default, rejects widened input before the relay, and returns only a
   validated `@g.us` group ID. A malformed success body is `outcome_unknown`, never a create.
+- A mocked end-to-end test drives the real work route, the real queue work entrypoint and the
+  real bridge `createLink` over a fake socket, with a mocked `groups.create`: success, all
+  three gate denials, idempotency replay/conflict, malformed input and the daily cap.
 - A group retry reuses the same idempotency key; a closed gate, stale session or conflicting
   key stops instead of creating a second group.
 - Daily AI and D1 caps fail closed before overage; invalid caps fail closed to zero.

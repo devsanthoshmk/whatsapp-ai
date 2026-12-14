@@ -9,7 +9,8 @@ import type { ReplyResult, ReplySender, ReplyTarget } from '../src/reply.ts'
 import type { WorkDb, WorkResult, WorkStatement } from '../src/types.ts'
 
 const schema = readFileSync(new URL('../migrations/0005_work_jobs.sql', import.meta.url), 'utf8') +
-  readFileSync(new URL('../migrations/0006_work_retention_index.sql', import.meta.url), 'utf8')
+  readFileSync(new URL('../migrations/0006_work_retention_index.sql', import.meta.url), 'utf8') +
+  readFileSync(new URL('../migrations/0007_group_tool_usage.sql', import.meta.url), 'utf8')
 
 class SqliteStatement implements WorkStatement {
   readonly #raw: DatabaseSync

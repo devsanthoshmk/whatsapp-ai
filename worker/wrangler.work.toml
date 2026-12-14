@@ -45,6 +45,9 @@ AI_MODEL = "@cf/ibm-granite/granite-4.0-h-micro"
 MAX_AI_NEURONS_PER_DAY = "7000"
 MAX_D1_WRITES_PER_DAY = "30000"
 MAX_JOBS_PER_DAY = "200"
+# Hard cap for the private groups.create tool. Each relay attempt, including a replay or a
+# failed attempt, reserves one usage row before the call.
+MAX_GROUP_TOOLS_PER_DAY = "50"
 
 # Test mode only. Comma-separated exact JIDs. Empty disables every chat, including real ones.
 # The live synthetic proof sets one synthetic JID at deploy time; this file stays empty.

@@ -89,7 +89,13 @@ test('link sends a hello, reports ready, serves an allowed request and rejects t
   socket.emit('message', { data: JSON.stringify({ type: 'request', id: 'two', method: 'POST', path: '/v1/operations/messages.text', body: '{}' }) })
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(JSON.parse(socket.sent.at(-1) ?? '{}'), {
-    type: 'response', id: 'two', status: 403, body: '{"error":"operation_not_allowed"}',
+    type: 'response', id: 'two', status: 403, body: '{"error":"mutations_disabled"}',
+  })
+
+  socket.emit('message', { data: JSON.stringify({ type: 'request', id: 'three', method: 'POST', path: '/v1/operations/groups.participants', body: '{}' }) })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(JSON.parse(socket.sent.at(-1) ?? '{}'), {
+    type: 'response', id: 'three', status: 403, body: '{"error":"operation_not_allowed"}',
   })
 
   socket.emit('close', {})

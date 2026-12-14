@@ -36,5 +36,6 @@ export interface WorkEnv {
   MAX_AI_NEURONS_PER_DAY?: string
   MAX_D1_WRITES_PER_DAY?: string
   MAX_JOBS_PER_DAY?: string
+  MAX_GROUP_TOOLS_PER_DAY?: string
   WORK_TEST_JID_ALLOWLIST?: string
 }

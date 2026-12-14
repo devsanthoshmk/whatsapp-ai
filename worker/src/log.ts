@@ -13,6 +13,7 @@ export type LogCode =
   | 'daily_ai_cap'
   | 'daily_d1_cap'
   | 'daily_job_cap'
+  | 'daily_group_tool_cap'
   | 'ai_failed'
   | 'ai_timeout'
   | 'empty_reply'

@@ -4,6 +4,12 @@ export const DEFAULT_MODEL = '@cf/ibm-granite/granite-4.0-h-micro'
 export const HARD_AI_NEURONS_PER_DAY = 7000
 export const HARD_D1_WRITES_PER_DAY = 30000
 export const HARD_JOBS_PER_DAY = 200
+/**
+ * Every private `groups.create` attempt costs one internal Worker request, one queue Worker
+ * request, one DO request and one bridge call, so bound it well below any shared ceiling.
+ * The cap is charged before the relay and includes replays and retries of the same key.
+ */
+export const HARD_GROUP_TOOLS_PER_DAY = 50
 
 /** Conservative reservation per model call; the real granite cost is about 3 neurons. */
 export const AI_NEURON_RESERVATION = 25
@@ -44,6 +50,7 @@ export interface WorkConfig {
   aiNeuronsPerDay: number
   d1WritesPerDay: number
   jobsPerDay: number
+  groupToolsPerDay: number
   replyEnabled: boolean
   /** The private `groups.create` tool route is off unless the operator enables it. */
   groupToolEnabled: boolean
@@ -81,6 +88,7 @@ export function readConfig(env: {
   MAX_AI_NEURONS_PER_DAY?: string
   MAX_D1_WRITES_PER_DAY?: string
   MAX_JOBS_PER_DAY?: string
+  MAX_GROUP_TOOLS_PER_DAY?: string
   REPLY_ENABLED?: string
   GROUP_TOOL_ENABLED?: string
   WORK_TEST_JID_ALLOWLIST?: string
@@ -95,6 +103,9 @@ export function readConfig(env: {
       env.MAX_D1_WRITES_PER_DAY, HARD_D1_WRITES_PER_DAY, HARD_D1_WRITES_PER_DAY,
     ),
     jobsPerDay: boundedInt(env.MAX_JOBS_PER_DAY, HARD_JOBS_PER_DAY, HARD_JOBS_PER_DAY),
+    groupToolsPerDay: boundedInt(
+      env.MAX_GROUP_TOOLS_PER_DAY, HARD_GROUP_TOOLS_PER_DAY, HARD_GROUP_TOOLS_PER_DAY,
+    ),
     replyEnabled: env.REPLY_ENABLED === 'true',
     groupToolEnabled: env.GROUP_TOOL_ENABLED === 'true',
     jidAllowlist: parseAllowlist(env.WORK_TEST_JID_ALLOWLIST),

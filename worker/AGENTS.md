@@ -11,9 +11,9 @@ jobs, the AI call and replies through the bridge.
 internal-only: no route, `workers_dev = false`, reached through the Phase 2 `WORK` service
 binding. It admits live text upserts into D1, makes one pinned Workers AI call, stores the
 reply and stops at `ready` while either reply gate is off. One explicit, gated
-`POST /v1/tools/groups.create` route exists for the bridge's `groups.create`; it has no caller
-binding, is not deployed, and is not an AI tool loop. Context, history and media are not
-built.
+`POST /v1/tools/groups.create` route exists for the bridge's `groups.create`; it reserves one
+D1 usage row per attempt under a hard daily cap, has no caller binding, is not deployed, and is
+not an AI tool loop. Context, history and media are not built.
 
 `wrangler.toml` retains the old `whatsapp-ai-worker` engine name and a legacy entry point for
 rollback. Do not deploy it from this checkout.

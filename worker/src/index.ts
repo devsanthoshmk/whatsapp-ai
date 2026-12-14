@@ -1,13 +1,13 @@
 import {
   AI_TIMEOUT_MS, MAX_HANDOFF_BODY_BYTES, PURGE_LIMIT, PURGE_PENDING_MS, RETENTION_MS,
-  readConfig,
+  readConfig, utcDay,
 } from './config.ts'
 import type { WorkConfig } from './config.ts'
 import { createAiRunner } from './ai.ts'
 import { parseHandoffEnvelope, readBoundedJson } from './envelope.ts'
 import { logger } from './log.ts'
 import { createRelaySender } from './reply.ts'
-import { purgeExpired } from './repository.ts'
+import { purgeExpired, reserveGroupTool } from './repository.ts'
 import { processEnvelope, recoverJobs, summaryLogFields } from './run.ts'
 import {
   MAX_GROUP_TOOL_BODY_BYTES, createGroupCreator, parseGroupCreateInput,
@@ -65,7 +65,8 @@ function stoppedStatus(code: string): number {
  * Tools-only group creation. The route is internal like `/v1/handoff` (no route and
  * `workers_dev = false`), so a public URL cannot reach it. It reuses the queue's authenticated
  * private mutation entrypoint and the bridge's `groups.create`, session check and idempotency
- * receipt. No model is called and no D1 row is written.
+ * receipt. No model is called. Each attempt reserves one row in `work_daily_usage` before the
+ * relay, so the route has a hard daily bound.
  */
 async function handleGroupCreate(
   request: Request, env: WorkEnv, config: WorkConfig,
@@ -83,6 +84,9 @@ async function handleGroupCreate(
   if (!IDEMPOTENCY_KEY.test(idempotencyKey)) {
     return toolFailure('rejected', 'idempotency_key_required', 400)
   }
+  if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '')) {
+    return toolFailure('rejected', 'json_required', 415)
+  }
 
   const raw = await readBoundedJson(request.body, MAX_GROUP_TOOL_BODY_BYTES)
   if (!raw.ok) {
@@ -93,6 +97,15 @@ async function handleGroupCreate(
 
   const creator = createGroupCreator(env.RELAY, env.RELAY_CALLER_KEY)
   if (!creator) return toolFailure('rejected', 'relay_unconfigured', 503)
+
+  const now = Date.now()
+  let reserved: boolean
+  try {
+    reserved = await reserveGroupTool(env.DB, utcDay(now), now, config.groupToolsPerDay)
+  } catch {
+    return toolFailure('retry', 'schema_missing', 503, true)
+  }
+  if (!reserved) return toolFailure('rejected', 'daily_group_tool_cap', 429)
 
   const result = await creator.create(input.value, sessionId, idempotencyKey)
   if (result.kind === 'created') {
@@ -124,6 +137,7 @@ export default {
         ok: true,
         replyEnabled: config.replyEnabled,
         groupToolEnabled: config.groupToolEnabled,
+        groupToolsPerDay: config.groupToolsPerDay,
         model: config.model,
         allowlistSize: config.jidAllowlist.size,
       })

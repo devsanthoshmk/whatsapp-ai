@@ -121,6 +121,10 @@ missing script fails the queue deployment.
    at `ready` with a stored reply and no relay call.
 10. With `GROUP_TOOL_ENABLED=false`, `POST /v1/tools/groups.create` through the `WORK` binding
     must return `403 tools_disabled` and make no relay call.
+11. When the group tool is eventually approved, confirm `groupToolsPerDay` in `/health` and
+    inspect `work_daily_usage.group_tools` after each approved call. The cap and the `429`
+    path are covered by the worker tests; do not create throwaway groups on the live account
+    just to exercise the rejection.
 
 The receipt table migration is additive and runs on the live Durable Object at first use:
 `event TEXT NOT NULL DEFAULT 'messages.upsert'` and `deliveries INTEGER NOT NULL DEFAULT 1`
@@ -174,16 +178,18 @@ Deploy:
    ```
 
    On the API path, list `d1_migrations`, then execute the unapplied
-   `worker/migrations/0005_work_jobs.sql` and `worker/migrations/0006_work_retention_index.sql`
-   statements as a batch and insert their rows into `d1_migrations`. The first creates
-   `work_envelopes`, `work_jobs`, `work_daily_usage` and `work_meta` plus their indexes; the
-   second adds the retention index on `work_jobs(created_at)`. Neither changes an existing
-   table.
+   `worker/migrations/0005_work_jobs.sql`, `0006_work_retention_index.sql` and
+   `0007_group_tool_usage.sql` statements as a batch and insert their rows into
+   `d1_migrations`. The first creates `work_envelopes`, `work_jobs`, `work_daily_usage` and
+   `work_meta` plus their indexes; the second adds the retention index on
+   `work_jobs(created_at)`; the third adds the `group_tools` counter to `work_daily_usage`
+   with default `0`. All three are additive, and `0007` preserves existing counter values.
 2. Set `WORK_TEST_JID_ALLOWLIST` to the intended chat JIDs for this deployment. The committed
    value is empty, which processes nothing. For the shadow proof, use one synthetic,
    non-dialable JID such as `000000000000000@s.whatsapp.net`; do not use a real contact.
 3. Keep `REPLY_ENABLED = "false"` and `GROUP_TOOL_ENABLED = "false"` until a reply or group
-   create is approved. Deploy:
+   create is approved. Leave `MAX_GROUP_TOOLS_PER_DAY` at `50` (or lower) when the tool is
+   enabled; every attempt, including a failure or replay, costs one D1 usage write. Deploy:
 
    ```sh
    npx wrangler deploy -c wrangler.work.toml
@@ -201,10 +207,12 @@ Deploy:
    malformed value leaves the job at `ready` / `gate_closed`.
 5. Redeploy the queue Worker with the `WORK` binding and `RELAY_MUTATIONS_ENABLED = "false"`.
    Keep `keep_bindings = ["secret_text"]` so the webhook secret survives the upload; otherwise
-   `/events` returns `503`. The upload must also declare `exports.WorkRelayEntrypoint` together
-   with the two Durable Object exports.
+   `/events` returns `503`. The script must export the `WorkRelayEntrypoint` class alongside
+   the two Durable Object classes. Named entrypoints are selected by the binding's
+   `entrypoint = "WorkRelayEntrypoint"`; no `exports.WorkRelayEntrypoint` config section is
+   required (the `exports` map is only for Durable Object and Workflow lifecycle entries).
 6. Verify the health route through the binding or a queue event:
-   `{ok: true, replyEnabled: false, groupToolEnabled: false,
+   `{ok: true, replyEnabled: false, groupToolEnabled: false, groupToolsPerDay: 50,
    model: "@cf/ibm-granite/granite-4.0-h-micro", allowlistSize: 1}`. The route is not publicly
    reachable.
 7. Send one signed synthetic `messages.upsert` with `type: "notify"` and the allowlisted test
@@ -251,8 +259,9 @@ validated; the two paths share only the relay credentials and gates.
 - App Worker: redeploy the previous version and restore the D1 backup if a destructive
   migration ran. To disable Phase 3 only, first redeploy the queue Worker **without** the
   `WORK` binding (the consumer returns to receipt-only behavior) and keep it attached until
-  the queue drains; then delete or roll back `chat-assist-work`. `0005_work_jobs.sql` is
-  additive, so the previous engine and the work tables can coexist; no D1 restore is needed.
+  the queue drains; then delete or roll back `chat-assist-work`. `0005_work_jobs.sql` and
+  `0007_group_tool_usage.sql` are additive, so the previous engine and the work tables can
+  coexist; no D1 restore is needed.
   Do not point an old queue consumer at the new receipt RPC shape, and do not remove the
   binding while handoffs are still retrying.
 - Never replay delayed commands into a later linked session.

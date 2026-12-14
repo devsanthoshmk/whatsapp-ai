@@ -127,12 +127,19 @@ export function createLink({ url, secret, status, sessionId, request, mutationsE
     if (typeof frame.id !== 'string' || frame.id.length > 128) return
     const method = typeof frame.method === 'string' ? frame.method : ''
     const path = typeof frame.path === 'string' ? frame.path : ''
-    if (!relayRequestAllowed(method, path, mutationsEnabled)) {
-      sendOn(source, { type: 'response', id: frame.id, status: 403, body: '{"error":"operation_not_allowed"}' })
-      return
-    }
     const operation = /^\/v1\/operations\/([a-z0-9.-]+)$/.exec(path)?.[1]
     const mutation = operation !== undefined && relayMutationOperations.has(operation)
+    if (!relayRequestAllowed(method, path, mutationsEnabled)) {
+      // Distinguish a known mutation blocked only by the gate from an operation outside the
+      // allowlist, so the caller can tell "turn the gate on" from "never allowed".
+      const error = mutation && method === 'POST' && !mutationsEnabled
+        ? 'mutations_disabled'
+        : 'operation_not_allowed'
+      sendOn(source, {
+        type: 'response', id: frame.id, status: 403, body: JSON.stringify({ error }),
+      })
+      return
+    }
     const idempotencyKey = typeof frame.idempotencyKey === 'string' ? frame.idempotencyKey : ''
     if (mutation && !/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey)) {
       sendOn(source, { type: 'response', id: frame.id, status: 400, body: '{"error":"idempotency_key_required"}' })

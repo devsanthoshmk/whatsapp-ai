@@ -45,7 +45,7 @@ chat-assist-event-queue
   ├─ named WorkRelayEntrypoint → private mutation route (service binding only, gate false)
   └─ /bridge/v2/archive → whatsapp-ai-worker (legacy shadow)
 
-chat-assist-work (checkout only, not deployed)
+chat-assist-work (deployed; group tool checkout only)
   └─ POST /v1/tools/groups.create → named WorkRelayEntrypoint
        (GROUP_TOOL_ENABLED false; no caller binding)
 ```
@@ -79,6 +79,10 @@ Verified on 2026-12-14:
 npm --prefix bridge run typecheck   pass
 npm --prefix bridge test            14/14 pass
 ```
+
+The checkout adds one bridge behavior: a known mutation blocked only by
+`RELAY_MUTATIONS_ENABLED` now returns `403 mutations_disabled` instead of
+`operation_not_allowed`. It is tested but not deployed.
 
 Live on the VM: `chat-assist-bridge.service` is enabled, active, linked and `open`;
 `link.connected: true`; RSS ~75 MiB, with no restarts. On 2026-12-13 the phone-code pairing succeeded on the
@@ -128,7 +132,7 @@ Verified on 2026-12-14:
 ```text
 npm --prefix worker/queue-test run typecheck   pass
 npm --prefix worker/queue-test test            69/69 pass
-./scripts/check.sh                             bridge 14/14, worker 75/75, queue 69/69
+./scripts/check.sh                             bridge 14/14, worker 81/81, queue 69/69
 ```
 
 Live proof on 2026-12-13 against `https://chat-assist-event-queue.sanpro.workers.dev`, with
@@ -190,10 +194,15 @@ Queue and Durable Object.
 - Group creation is implemented as one explicit tool, not an AI tool loop. Internal
   `POST /v1/tools/groups.create` validates subject (1–256), 1–32 unique participant user JIDs
   and an optional history mode, then calls the queue's private `groups.create` entrypoint with
-  the caller's session and idempotency key. It is gated by `GROUP_TOOL_ENABLED=false`, which is
-  independent of `REPLY_ENABLED`, and still needs both `RELAY_MUTATIONS_ENABLED` gates. It
-  writes no D1 row and calls no model. The route has no caller binding and is not deployed.
-- Caps: 7,000 AI neurons/day, 30,000 estimated D1 writes/day, 200 jobs/day. Caps fail closed
+  the caller's session and idempotency key. It requires a JSON content type, is gated by
+  `GROUP_TOOL_ENABLED=false` (independent of `REPLY_ENABLED`), and still needs both
+  `RELAY_MUTATIONS_ENABLED` gates. Each attempt reserves one row in `work_daily_usage` before
+  the relay under a hard `MAX_GROUP_TOOLS_PER_DAY=50` cap, so a spent cap returns
+  `429 daily_group_tool_cap`; no model is called. The route has no caller binding and is not
+  deployed. A mocked end-to-end test drives the real work route, queue entrypoint and bridge
+  `createLink` over a fake socket, with a mocked `groups.create`.
+- Caps: 7,000 AI neurons/day, 30,000 estimated D1 writes/day, 200 jobs/day, 50 group-tool
+  attempts/day. Caps fail closed
   (`429`-equivalent rejection or a `ready` job without a model call) and never overage.
 - The old AI engine `whatsapp-ai-worker` is untouched and still deployed. `worker/wrangler.toml`
   now points `main` at `legacy/whatsapp-ai-worker.ts`, so a plain `wrangler deploy` from
@@ -204,7 +213,7 @@ Verified on 2026-12-14:
 
 ```text
 npm --prefix worker run typecheck   pass
-npm --prefix worker test            75/75 pass
+npm --prefix worker test            81/81 pass
 ```
 
 Live shadow proof on 2026-12-13 against the deployed `chat-assist-work` with both reply gates
@@ -241,10 +250,10 @@ remain in D1.
 | GCP VM | `whatsapp-baileys-vm`, `us-central1-a` | RUNNING; new bridge active and linked; old service disabled |
 | Cloudflare Worker | `whatsapp-ai-worker` | Deployed; old AI engine; idle; rollback |
 | Cloudflare Worker | `chat-assist-event-queue` | Deployed; `/events`, `/link`, named work mutation entrypoint, `/receipts`, legacy archive, receipt + handoff consumer |
-| Cloudflare Worker | `chat-assist-work` | Deployed (build before the group tool); no route, `workers_dev` off, `WORK` binding only; reply gates off |
+| Cloudflare Worker | `chat-assist-work` | Deployed (build before the group tool); no route, `workers_dev` off, `WORK` binding only; reply gates off. Checkout adds the tool cap and e2e test, not deployed |
 | Queue | `chat-assist-whatsapp-events` | 24 h retention, batch 5, 3 retries |
 | Dead-letter | `chat-assist-whatsapp-events-dlq` | No consumer |
-| D1 | `whatsapp-ai-db` | Migrations `0001`–`0006`; chat archive disabled/purged; `work_*` tables hold the synthetic proofs |
+| D1 | `whatsapp-ai-db` | Migrations `0001`–`0006` live; `0007` (`group_tools` counter) pending deployment; chat archive disabled/purged; `work_*` tables hold the synthetic proofs |
 | Durable Object | `chat-assist-event-queue_QueueReceipts` | Receipts only |
 | Durable Object | `chat-assist-event-queue_BridgeLink` | Hibernating relay for one bridge socket |
 | Cron | `chat-assist-work` | Hourly bounded retention purge + stored-reply recovery |
@@ -275,8 +284,9 @@ Exact account IDs, queue IDs, paths and commands are in the git-ignored
    off.
 2. Review the mutation allowlist and idempotency path, then enable `RELAY_MUTATIONS_ENABLED`
    and `REPLY_ENABLED` for one allowlisted recipient before widening.
-3. Deploy the group tool only with an approved internal caller, then review its input bounds,
-   session handling and idempotency replay before enabling `GROUP_TOOL_ENABLED` and both
+3. Before deploying the group tool, apply `0007_group_tool_usage.sql`, then deploy only with
+   an approved internal caller and review its input bounds, session handling, idempotency
+   replay and the `MAX_GROUP_TOOLS_PER_DAY` cap before enabling `GROUP_TOOL_ENABLED` and both
    mutation gates.
 4. Add durable history/search and the second AI turn before expecting useful long-context
    answers.
