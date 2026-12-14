@@ -191,7 +191,9 @@ function isMessageKey(value: unknown): boolean {
   for (const field of ['remoteJid', 'participant', 'participantAlt', 'remoteJidAlt']) {
     const found = value[field]
     if (found === undefined || found === null) continue
-    if (typeof found !== 'string' || found.length === 0 || found.length > 512) return false
+    // Baileys cleanMessage() writes an absent direct-message participant/alias as ''. Treat
+    // that as absent: handoff canonicalizes it to null, so the effect key is unchanged.
+    if (typeof found !== 'string' || found.length > 512) return false
   }
   if (value.fromMe !== undefined && value.fromMe !== null && typeof value.fromMe !== 'boolean') {
     return false

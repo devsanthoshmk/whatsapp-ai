@@ -145,6 +145,23 @@ test('a missing session is normalized to null and the queue id is kept', async (
   assert.equal(handoff?.items.length, 1)
 })
 
+test('an empty optional identity field is canonicalized like an absent one', async () => {
+  const text = 'hello'
+  const [empty] = await values(encode(upsert([{
+    key: {
+      remoteJid: 'a@s.whatsapp.net', fromMe: false, id: 'm1', participant: '',
+    },
+    message: { conversation: text },
+  }])), 1)
+  const [absent] = await values(encode(upsert([{
+    key: { remoteJid: 'a@s.whatsapp.net', fromMe: false, id: 'm1' },
+    message: { conversation: text },
+  }])), 1)
+  assert.deepEqual(empty?.items[0]?.key, absent?.items[0]?.key)
+  assert.equal(empty?.items[0]?.key.participant, null)
+  assert.equal(empty?.items[0]?.text, text)
+})
+
 test('an out-of-range item count is rejected before the handoff', async () => {
   assert.deepEqual(
     await normalizeForWork(encode(upsert([])), 0),

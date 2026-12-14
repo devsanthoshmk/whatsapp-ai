@@ -157,6 +157,27 @@ test('rejects malformed envelopes', () => {
   assert.deepEqual(parseEvent(new Uint8Array([0xff, 0xfe])), { ok: false, code: 'invalid_envelope' })
 })
 
+test('accepts the empty participant Baileys emits for a direct message', () => {
+  // Observed live shape: cleanMessage() normalizes the absent direct-message participant to
+  // ''. The queue must accept it and the handoff canonicalizes it back to null.
+  const value = envelope('messages.upsert', {
+    type: 'notify',
+    messages: [{
+      key: {
+        remoteJid: '1234567890@s.whatsapp.net',
+        fromMe: false,
+        id: 'msg-direct',
+        participant: '',
+      },
+      message: { conversation: 'hi' },
+    }],
+  })
+  assert.deepEqual(parseEvent(encode(value)), {
+    ok: true,
+    value: { id: value.id, event: 'messages.upsert', itemCount: 1 },
+  })
+})
+
 test('accepts a missing sessionId and nullable key fields', () => {
   const value = envelope('messages.update', [{
     key: { remoteJid: null, fromMe: null, id: 'msg-one', participant: null },
@@ -183,6 +204,8 @@ test('rejects invalid upsert shapes', () => {
     { ...base, messages: [{ key: {} }] },
     { ...base, messages: [{ key: { id: '' } }] },
     { ...base, messages: [{ key: { id: 5 } }] },
+    { ...base, messages: [{ key: { id: 'x', participant: 5 } }] },
+    { ...base, messages: [{ key: { id: 'x', participant: 'p'.repeat(513) } }] },
     { ...base, messages: [{ key: { id: 'x' }, message: 'text' }] },
     { ...base, requestId: 5 },
     { ...base, history: [] },

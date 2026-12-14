@@ -76,7 +76,10 @@ function messageTimestamp(value: unknown): number | null {
 }
 
 function optionalKey(value: unknown): string | null | undefined {
-  if (value === undefined || value === null) return null
+  // An empty string is how Baileys represents an absent optional identity field on a direct
+  // message. Canonicalize it to null so the handoff (and the Phase 3 effect key) sees the
+  // same value whether the field is empty or omitted.
+  if (value === undefined || value === null || value === '') return null
   if (typeof value !== 'string' || value.length === 0 || value.length > MAX_HANDOFF_KEY_CHARS) {
     return undefined
   }

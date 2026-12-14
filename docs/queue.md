@@ -67,7 +67,9 @@ are validated and unknown protobuf fields are allowed. The body cap bounds them.
 | `message-receipt.update` | Non-empty array of `{key, receipt}`: key with non-empty `id`; `receipt` object, with optional string `userJid` (inside the receipt, as Baileys emits it). | array length |
 
 The key check requires a non-empty `id` (at most 512 characters), allows nullable
-`remoteJid`/`participant`/`fromMe` and the LID alias fields, and allows extra key fields.
+`remoteJid`/`participant`/`fromMe` and the LID alias fields, and allows extra key fields. An
+empty string in an optional identity field is treated as absent; the handoff emits `null` for
+it, so the Phase 3 effect key matches the shape where Baileys omits the field.
 
 `connection.update` is **not** accepted in this rollout. The bridge redacts it, but many
 updates carry only `{}` and Phase 2 has no use for the metadata; accepting it would add a
