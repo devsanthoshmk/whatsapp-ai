@@ -328,8 +328,8 @@ The Phase 3 handoff adds **no queue operation**: it is one service-binding fetch
 existing consumer delivery. It adds one `chat-assist-work` Worker request per chunk (one per
 envelope up to five items and at most eight chunks per delivery), one D1 job write per effect
 and, when replies are enabled, one relay request per send attempt. A `groups.create` tool call
-is one internal work Worker request plus one private relay request; it is not a queue path and
-writes no D1 row. The worst-case Phase 3 estimate is in
+is one internal work Worker request plus one private relay request and one D1 usage write; it
+is not a queue path. The worst-case Phase 3 estimate is in
 [`worker.md`](worker.md#budgets-and-free-tier): ~5,200 D1 writes/day and ≤5,000 reserved AI
 neurons/day at the 200-job cap. Keep the account on Workers Free for a zero-cost rollout and
 verify current limits at rollout.
