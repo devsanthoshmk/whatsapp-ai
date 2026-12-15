@@ -18,8 +18,9 @@ Read in this order, then stop:
 3. Only the phase doc for the task: `docs/bridge.md`, `docs/queue.md` or `docs/worker.md`.
 4. Before editing a package, read its local `AGENTS.md`: `bridge/AGENTS.md`,
    `worker/AGENTS.md`, `worker/queue-test/AGENTS.md` or `docs/AGENTS.md`.
-5. Before any remote or access command: `docs/local/ENVIRONMENT.md` (git-ignored). If it is
-   absent, stop and ask for the local environment notes.
+5. Before accessing a deployed service, read the [machine setup](docs/README.md#machine-setup)
+   and `docs/local/ENVIRONMENT.md` (git-ignored). If the notes are missing, continue local
+   work and resolve the missing access details before touching deployed services.
 
 Do not scan `git log`, deleted plans, `.rebuild-backup/`, unrelated phase docs, or the whole
 codebase to infer architecture. If a fact is missing, read the owning doc or ask. Do not
@@ -31,7 +32,7 @@ create a second source of truth.
   behavior, contract, limit, deployment or status change without a doc update is incomplete.
   If no doc needs changing, say so explicitly in the final response.
 - **TypeScript only** for application code, tests and Node scripts. Run strict type checks
-  and the phase tests before handing back changes. `./scripts/check.sh` runs both packages.
+  and the phase tests before handing back changes. `sh scripts/check.sh` checks all three packages.
 - **GCP E2** is only the persistent WhatsApp connection and webhook/action gateway. Keep
   its code, memory, disk and egress bounded.
 - **Cloudflare** owns retrieval, storage, search, processing, AI, tool calls and replies.
@@ -39,6 +40,9 @@ create a second source of truth.
   a paid resource without explicit approval. Billing alerts are not a guarantee.
 - **No secrets or WhatsApp content** in Git, docs, logs or commit messages. Local access
   details live only in `docs/local/ENVIRONMENT.md`.
+- **Portable handoffs.** Keep provider setup, agent tooling and host-specific commands out
+  of shared rules. Record verified outcomes and pending decisions in `docs/status.md` so a
+  fresh checkout is enough to resume without previous chat sessions.
 - **No second WhatsApp socket.** Replies must go through the same bridge.
 - **Do not claim lossless delivery.** The bridge → Cloudflare hop is best effort. Retries
   begin after the queue accepts an event.
@@ -100,8 +104,8 @@ A change is not done until all of these are true:
 bridge/       Phase 1 — Baileys gateway (deployed on the E2 VM)
 worker/
   queue-test/ Phase 2 — queue ingress, consumer, receipt DO, fault tests
-  migrations/ Phase 3 — D1 schema, not wired to a consumer yet
-  wrangler.toml Phase 3 placeholder; worker/src is not in this checkout
+  migrations/ Phase 3 — D1 schema and migration history
+  src/        Phase 3 — job admission, AI, tools and replies
 docs/         Committed design, contracts and status
 docs/local/   Git-ignored environment/access notes (not committed)
 ```

@@ -4,7 +4,7 @@
 **Source of truth:** this page. Phase contracts are in [`bridge.md`](bridge.md),
 [`queue.md`](queue.md) and [`worker.md`](worker.md).
 
-**Last verified:** 2026-12-14.
+**Last verified:** checkout checks 2026-12-16; live evidence through 2026-12-14.
 
 ## Headline
 
@@ -14,16 +14,10 @@ read-only WebSocket relay and an internal Phase 3 handoff. The first Phase 3 sli
 (`chat-assist-work`) is deployed in shadow mode: it creates durable D1 jobs, makes one pinned
 Workers AI call, stores the reply and stops at `ready` because both reply gates are off. A
 gated, tools-only `groups.create` route is built in the checkout but not deployed and not
-wired to any caller. No live incoming WhatsApp event has been observed yet. The end-to-end
-target is roughly **60% built**.
+wired to any caller. No live incoming WhatsApp event has been observed on this path.
 
-## Phase scorecard
-
-| Phase | Built | Live | Main gap |
-| --- | --- | --- | --- |
-| 1. Bridge | ~95% | ~90% | Linked and serving; live incoming event not observed yet |
-| 2. Queue | ~90% | ~80% | Five signed events, relay and handoff deployed; no real inbound event observed |
-| 3. Work | ~40% | ~30% | Explicit gated `groups.create` tool built, not deployed; no model-driven tools, context or history; replies gated off |
+**Checkout checks (2026-12-16):** `sh scripts/check.sh` passed all strict type checks
+and 166 tests (bridge 14, work 81, queue 71).
 
 ## Production path today
 
@@ -62,6 +56,10 @@ identity fields and normalizes them to `null` at handoff (`7a9be0f`). At 07:52 U
 a signed synthetic `messages.update` with empty `participant` and `remoteJidAlt`
 fields returned `202`; its durable receipt recorded one item and one delivery.
 Phase 3 handoff and real WhatsApp inbound delivery were not verified by that check.
+Earlier synthetic shadow proof (below) still stands. The later phone-driven inbound
+attempt ended without sending a message, and the group-tool rollout did not complete.
+Treat an intermediate upload report as insufficient evidence of active traffic or applied
+migrations.
 
 ### Phase 1 — bridge
 
@@ -79,13 +77,6 @@ Phase 3 handoff and real WhatsApp inbound delivery were not verified by that che
   four pending calls, a 20-second call timeout, a 300 KiB response cap and 1–30-second
   reconnect backoff.
 - `sharp` installed on the VM; the three image operations are available.
-
-Verified on 2026-12-14:
-
-```text
-npm --prefix bridge run typecheck   pass
-npm --prefix bridge test            14/14 pass
-```
 
 The checkout adds one bridge behavior: a known mutation blocked only by
 `RELAY_MUTATIONS_ENABLED` now returns `403 mutations_disabled` instead of
@@ -134,16 +125,7 @@ connection and none during controlled tests. View-once download was not establis
   conflict, failed and retry-exhausted outcomes. Workers Logs is enabled with
   `invocation_logs = false` on the free plan (0.5 GB/day hard stop).
 
-Verified on 2026-12-14:
-
-```text
-npm --prefix worker/queue-test run typecheck   pass
-npm --prefix worker/queue-test test            69/69 pass
-./scripts/check.sh                             bridge 14/14, worker 81/81, queue 69/69
-```
-
-Live proof on 2026-12-13 against `https://chat-assist-event-queue.sanpro.workers.dev`, with
-signed synthetic events:
+Live proof on 2026-12-13 against the queue Worker, with signed synthetic events:
 
 ```text
 POST /events messages.upsert          202; receipt event=messages.upsert items=2
@@ -216,13 +198,6 @@ Queue and Durable Object.
   `worker/` refuses/fails safe instead of replacing the new app; `wrangler.work.toml` is the
   deploy config for `chat-assist-work`.
 
-Verified on 2026-12-14:
-
-```text
-npm --prefix worker run typecheck   pass
-npm --prefix worker test            81/81 pass
-```
-
 Live shadow proof on 2026-12-13 against the deployed `chat-assist-work` with both reply gates
 off, one signed synthetic `messages.upsert` `notify` event sent through the real `/events`
 route from the VM:
@@ -265,8 +240,7 @@ remain in D1.
 | Durable Object | `chat-assist-event-queue_BridgeLink` | Hibernating relay for one bridge socket |
 | Cron | `chat-assist-work` | Hourly bounded retention purge + stored-reply recovery |
 
-Exact account IDs, queue IDs, paths and commands are in the git-ignored
-`docs/local/ENVIRONMENT.md`.
+Resolve exact resource targets using your [machine setup](README.md#machine-setup).
 
 ## Blockers
 
@@ -287,8 +261,10 @@ Exact account IDs, queue IDs, paths and commands are in the git-ignored
 
 ## Next steps
 
-1. Observe one real incoming message and confirm receipt → handoff → `ready` with both gates
-   off.
+1. With the mutation gates off, arrange one controlled incoming message from an authorized
+   sender. Confirm a queue receipt, completed handoff and a `ready` job with zero relay
+   attempts. If inbound testing is blocked, a signed synthetic `notify` event can verify
+   the currently serving queue-to-work path; it does not prove WhatsApp delivery.
 2. Review the mutation allowlist and idempotency path, then enable `RELAY_MUTATIONS_ENABLED`
    and `REPLY_ENABLED` for one allowlisted recipient before widening.
 3. Before deploying the group tool, apply `0007_group_tool_usage.sql`, then deploy only with

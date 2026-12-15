@@ -260,7 +260,7 @@ The prior hosted smoke (upsert path, 2026-12-13) exercised real Queue retries, t
 restart. This release reuses that ack/retry/DLQ path and adds the generalized validators and
 receipt columns; it was not re-run as a hosted harness deployment.
 
-Live proof on 2026-12-13, against `https://chat-assist-event-queue.sanpro.workers.dev` with
+Live proof on 2026-12-13, against the queue Worker with
 signed synthetic events:
 
 ```text

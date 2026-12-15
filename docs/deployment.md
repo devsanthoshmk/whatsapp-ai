@@ -133,12 +133,12 @@ Worker can still insert and call `record(id, digest, count)`/`hasReceipt(id)` af
 Durable Object SQL evaluates cursors lazily, so every migration and write reads its cursor; a
 discarded `.exec()` would silently skip the statement.
 
-The live script was deployed with declarative `exports` (`default`, `QueueReceipts`,
-`BridgeLink`) and `keep_bindings` for the secret. Cloudflare's legacy `migrations` object is
-currently rejected client-side by the MCP validator even though the API accepts it; do not
-replace the `exports` block with `migrations` without re-testing the upload path. Keep the
-`keep_bindings: ["secret_text"]` entry: replacing the script without it drops `WEBHOOK_KEY` /
-`WEBHOOK_SECRET` and makes `/events` return `503`.
+When updating the live script, preserve the existing Durable Object namespaces and verify the
+bundle exports `default`, `QueueReceipts`, `BridgeLink` and `WorkRelayEntrypoint`. Retain the
+configured secrets across the upload and verify their binding names afterward. For a direct
+Cloudflare script upload, use `keep_bindings: ["secret_text"]`; losing `WEBHOOK_KEY` or
+`WEBHOOK_SECRET` can make `/events` return `503`. Check the resulting version and traffic
+allocation before recording the release as live.
 
 Workers Logs is enabled for the live script (`[observability]` with `logs.invocation_logs =
 false`, head sampling 1). The free plan hard-stops at 0.5 GB/day with no billing. The Worker
