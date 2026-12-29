@@ -17,11 +17,13 @@ export function liveDispatchAllowed(env: WorkEnv, input: PiRunInput) {
 
 export function outcomeReaction(result: PiRunResult) {
   if (result.state === 'replied') return '✨'
-  if (result.failureCode?.endsWith('_timeout')) return '⏱️'
   // An uncertain send should not claim either delivery or failure.
-  if (result.state === 'reconcile' && (!result.failureCode || result.failureCode === 'outcome_unknown')) return ''
+  if (result.state === 'reconcile') return ''
+  if (result.failureCode?.endsWith('_timeout')) return '⏱️'
   return '🥀'
 }
+
+const REACTION_TIMEOUT_MS = 750
 
 export function startReactions(env: WorkEnv, input: PiRunInput) {
   const { triggerKey: target, scope } = input
@@ -33,18 +35,20 @@ export function startReactions(env: WorkEnv, input: PiRunInput) {
     target.remoteJidAlt === scope.chatJid && scope.chatJid.endsWith('@s.whatsapp.net'))) return
 
   const key = Object.fromEntries(Object.entries(target).filter(([, value]) => value !== null))
-  const send = async (step: string, text: string) => {
-    if (!liveDispatchAllowed(env, input)) return
+  const send = async (step: string, text: string, signal = AbortSignal.timeout(REACTION_TIMEOUT_MS)) => {
+    if (signal.aborted || !liveDispatchAllowed(env, input)) return
     const response = await postToWorkRelay(relay, secret, {
       path: '/work/v1/operations/messages.react',
       sessionId: scope.sessionId,
       idempotencyKey: 'wa-react-' + input.jobId + '-' + step,
       body: JSON.stringify({ key, text }),
+      signal,
     })
     return response.kind === 'response' && response.status === 200
   }
 
   let reserved = false
+  let successAttempted = false
   let stopped = false
   let busy = false
   let frame = 0
@@ -64,14 +68,49 @@ export function startReactions(env: WorkEnv, input: PiRunInput) {
   }
   const timer = setInterval(tick, 2000)
   tick()
-  return async (result: PiRunResult) => {
+  const stop = () => {
     stopped = true
     clearInterval(timer)
-    await pending
-    if (reserved) {
-      const text = outcomeReaction(result)
-      // A retried job can recover from an earlier timeout and ultimately deliver.
-      await send('final-' + (text.codePointAt(0) ?? 0), text).catch(() => undefined)
-    }
+  }
+  return {
+    async beforeReply(deadline: number) {
+      stop()
+      // Leave time for the text send when the job is already near its deadline.
+      const allowance = Math.min(REACTION_TIMEOUT_MS, deadline - Date.now() - REACTION_TIMEOUT_MS)
+      if (allowance <= 0) return
+      const controller = new AbortController()
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      const elapsed = new Promise<void>(resolve => {
+        timeout = setTimeout(() => {
+          resolve()
+          controller.abort()
+        }, allowance)
+      })
+      try {
+        await Promise.race([elapsed, pending.then(async () => {
+          if (!reserved || controller.signal.aborted) return
+          successAttempted = true
+          await send('success', '✨', controller.signal)
+        })])
+      } catch {
+        // A reaction failure cannot block the reply.
+      } finally {
+        clearTimeout(timeout)
+      }
+    },
+    async finish(result: PiRunResult) {
+      stop()
+      if (result.state === 'replied') return
+      await pending
+      if (!reserved) return
+      try {
+        // The initial reservation covers one outcome. A correction is an extra write.
+        if (successAttempted && !await reservePiResources(env, 'reactionStep', Date.now())) return
+        const text = outcomeReaction(result)
+        await send('final-' + (text.codePointAt(0) ?? 0), text)
+      } catch {
+        // Final reactions are best effort.
+      }
+    },
   }
 }

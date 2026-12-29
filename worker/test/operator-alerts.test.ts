@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { utcDay } from '../src/config.ts'
-import { isOperatorAlert, observeOperatorSession, purgeOperatorAlerts, reportOperatorBudgets } from '../src/operator-alerts.ts'
+import {
+  isOperatorAlert, observeOperatorSession, purgeOperatorAlerts, reportOperatorBudgets, reportOperatorPiFailure,
+} from '../src/operator-alerts.ts'
 import type { WorkEnv } from '../src/types.ts'
 import { CHAT, SESSION, envelope, item, sqliteDb } from './support.ts'
 
@@ -64,6 +66,30 @@ test('alerts report thresholds and rejections once through the relay with replie
     assert.match(seen[1]!, /WARNING.*90% \(8100\/9000\)/)
     assert.match(seen[2]!, /ERROR.*100% \(9000\/9000\)/)
     assert.match(seen[3]!, /ERROR.*rejected \(Workers AI budget 9000\/9000\)/)
+  } finally {
+    raw.close()
+  }
+})
+
+test('the Pi failure gate defaults closed and budget alerts can still send', async () => {
+  const { env, raw, requests, usage } = fixture()
+  try {
+    await observeOperatorSession(env, envelope([], { receivedAt: now }), now)
+    let formats = 0
+    for (const value of [undefined, 'false', 'TRUE', '1']) {
+      await reportOperatorPiFailure({ ...env, WORK_PI_FAILURE_ALERTS_ENABLED: value },
+        now, SESSION, 'a'.repeat(64), () => {
+          formats++
+          return 'failure alert'
+        })
+    }
+    assert.equal(formats, 0)
+    assert.equal(requests.length, 0)
+    assert.deepEqual(raw.prepare('SELECT alert_key FROM work_operator_alerts').all(), [])
+
+    await usage(9000)
+    await reportOperatorBudgets({ ...env, WORK_PI_FAILURE_ALERTS_ENABLED: 'false' }, now)
+    assert.equal(requests.length, 1)
   } finally {
     raw.close()
   }

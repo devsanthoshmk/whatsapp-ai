@@ -1,6 +1,6 @@
 ---
 name: whatsapp-reply
-description: Write the final WhatsApp reply. Use for every message to keep the answer short, in the sender's language, and safe to send.
+description: Formatting guidance for concise WhatsApp replies.
 ---
 
 # WhatsApp reply

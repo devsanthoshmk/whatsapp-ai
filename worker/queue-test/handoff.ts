@@ -11,6 +11,7 @@ export const MAX_HANDOFF_CHUNKS = 8
 export const MAX_HANDOFF_TOTAL_ITEMS = MAX_HANDOFF_ITEMS * MAX_HANDOFF_CHUNKS
 export const MAX_HANDOFF_TEXT_CHARS = 2000
 export const MAX_HANDOFF_KEY_CHARS = 512
+export const MAX_HANDOFF_METADATA_CHARS = 120
 export const MAX_HANDOFF_BYTES = 60 * 1024
 
 export interface HandoffEnvelope {
@@ -35,6 +36,8 @@ export interface HandoffItem {
   kind: 'text' | 'unsupported'
   text: string | null
   timestamp: number | null
+  senderContactName?: string
+  chatTitle?: string
 }
 
 export type NormalizeResult =
@@ -112,22 +115,58 @@ function handoffKey(value: unknown): HandoffItem['key'] | undefined {
   }
 }
 
-function normalizeUpsert(data: unknown): HandoffItem[] | undefined {
+function isPossibleTrigger(text: string | null): boolean {
+  return text !== null && /@(?:ai|assist)/i.test(text)
+}
+
+function optionalMetadataName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!cleaned) return undefined
+  if (cleaned.length <= MAX_HANDOFF_METADATA_CHARS) return cleaned
+  let end = MAX_HANDOFF_METADATA_CHARS
+  const last = cleaned.charCodeAt(end - 1)
+  if (last >= 0xd800 && last <= 0xdbff) end--
+  const clipped = cleaned.slice(0, end).trimEnd()
+  return clipped || undefined
+}
+
+interface NormalizedEntry {
+  base: HandoffItem
+  metadata?: Pick<HandoffItem, 'senderContactName' | 'chatTitle'>
+}
+
+function normalizeUpsert(data: unknown): NormalizedEntry[] | undefined {
   if (!isRecord(data) || !Array.isArray(data.messages)) return
-  const items: HandoffItem[] = []
+  const entries: NormalizedEntry[] = []
   for (const message of data.messages) {
     if (!isRecord(message)) return
     const key = handoffKey(message.key)
     if (!key) return
     const text = messageText(message.message)
-    items.push({
+    const item: HandoffItem = {
       key,
       kind: text ? 'text' : 'unsupported',
       text,
       timestamp: messageTimestamp(message.messageTimestamp),
-    })
+    }
+    let metadata: Pick<HandoffItem, 'senderContactName' | 'chatTitle'> | undefined
+    if (isPossibleTrigger(text)) {
+      // Never forward pushName or misattribute the DM peer as sender on outgoing messages.
+      const senderContactName = key.fromMe === true
+        ? undefined
+        : optionalMetadataName(message.senderContactName)
+      const chatTitle = optionalMetadataName(message.chatTitle)
+      if (senderContactName || chatTitle) {
+        metadata = {
+          ...(senderContactName ? { senderContactName } : {}),
+          ...(chatTitle ? { chatTitle } : {}),
+        }
+      }
+    }
+    entries.push({ base: item, metadata })
   }
-  return items
+  return entries
 }
 
 function hex(bytes: ArrayBuffer): string {
@@ -196,42 +235,62 @@ export async function normalizeForWork(
       : { ok: true, values: [envelope] }
   }
 
-  const items = normalizeUpsert(value.data)
-  if (!items || items.length !== itemCount) return { ok: false, code: 'invalid_shape' }
+  const entries = normalizeUpsert(value.data)
+  if (!entries || entries.length !== itemCount) return { ok: false, code: 'invalid_shape' }
 
-  if (items.length > MAX_HANDOFF_TOTAL_ITEMS) return { ok: false, code: 'too_many_items' }
+  if (entries.length > MAX_HANDOFF_TOTAL_ITEMS) return { ok: false, code: 'too_many_items' }
 
-  const chunks: HandoffEnvelope[] = []
-  let current: HandoffItem[] = []
-  const build = async (chunkItems: HandoffItem[]): Promise<HandoffEnvelope> => ({
+  // Pack chunks strictly without optional metadata so chunk boundaries, counts, and derived
+  // envelope IDs never shift when contact/group cache state changes across deliveries.
+  const chunks: NormalizedEntry[][] = []
+  let current: NormalizedEntry[] = []
+  const buildBase = async (chunkEntries: NormalizedEntry[], index: number): Promise<HandoffEnvelope> => ({
     ...base,
-    envelopeId: await chunkEnvelopeId(originalId, chunks.length),
-    itemCount: chunkItems.length,
-    items: chunkItems,
+    envelopeId: await chunkEnvelopeId(originalId, index),
+    itemCount: chunkEntries.length,
+    items: chunkEntries.map(entry => entry.base),
   })
   const flush = async (): Promise<boolean> => {
     if (current.length === 0) return true
-    const envelope = await build(current)
-    if (encodedSize(envelope) > MAX_HANDOFF_BYTES) return false
-    chunks.push(envelope)
+    if (encodedSize(await buildBase(current, chunks.length)) > MAX_HANDOFF_BYTES) return false
+    chunks.push(current)
     current = []
     return true
   }
 
-  for (const item of items) {
-    const candidate = [...current, item]
-    const envelope = await build(candidate)
-    if (candidate.length <= MAX_HANDOFF_ITEMS && encodedSize(envelope) <= MAX_HANDOFF_BYTES) {
+  for (const entry of entries) {
+    const candidate = [...current, entry]
+    if (candidate.length <= MAX_HANDOFF_ITEMS &&
+      encodedSize(await buildBase(candidate, chunks.length)) <= MAX_HANDOFF_BYTES) {
       current = candidate
       continue
     }
     if (!await flush()) return { ok: false, code: 'too_large' }
-    current = [item]
-    if (encodedSize(await build(current)) > MAX_HANDOFF_BYTES) {
+    current = [entry]
+    if (encodedSize(await buildBase(current, chunks.length)) > MAX_HANDOFF_BYTES) {
       return { ok: false, code: 'too_large' }
     }
   }
   if (!await flush()) return { ok: false, code: 'too_large' }
   if (chunks.length > MAX_HANDOFF_CHUNKS) return { ok: false, code: 'too_many_items' }
-  return { ok: true, values: chunks }
+
+  const values: HandoffEnvelope[] = []
+  for (let index = 0; index < chunks.length; index++) {
+    const chunkEntries = chunks[index]!
+    const baseEnvelope = await buildBase(chunkEntries, index)
+    if (!chunkEntries.some(entry => entry.metadata !== undefined)) {
+      values.push(baseEnvelope)
+      continue
+    }
+    const enrichedEnvelope: HandoffEnvelope = {
+      ...baseEnvelope,
+      items: chunkEntries.map(entry => entry.metadata
+        ? { ...entry.base, ...entry.metadata }
+        : entry.base),
+    }
+    values.push(encodedSize(enrichedEnvelope) <= MAX_HANDOFF_BYTES
+      ? enrichedEnvelope
+      : baseEnvelope)
+  }
+  return { ok: true, values }
 }

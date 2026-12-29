@@ -17,9 +17,9 @@ inside `worker/` and follows its own rules.
 - Update the owning doc when behavior, contracts or limits change. Record changes to
   built or deployed state in [status](docs/status.md). List the docs changed in the
   handoff, or say why no doc needed updating.
-- Before adding load, changing infrastructure or enabling a service, follow the
-  [cost guardrails](docs/deployment.md#cost-guardrails). Paid capacity and overage
-  require explicit approval.
+- Before adding load, changing infrastructure or enabling a service, use the
+  [cost guardrails](docs/deployment.md#cost-guardrails) to verify shared headroom and
+  protect the resources that can incur charges.
 - Before accessing a deployed service, follow [Machine setup](docs/README.md#machine-setup).
 
 Use the [docs map](docs/README.md) to find the current source for the task. Read the

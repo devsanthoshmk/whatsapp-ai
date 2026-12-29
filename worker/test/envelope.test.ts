@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { MAX_HANDOFF_BODY_BYTES } from '../src/config.ts'
-import { parseHandoffEnvelope, readBoundedJson } from '../src/envelope.ts'
+import { MAX_ITEM_METADATA_CHARS, parseHandoffEnvelope, readBoundedJson } from '../src/envelope.ts'
 import { CHAT, SESSION, envelope, item } from './support.ts'
 
 function clone<T>(value: T): T {
@@ -145,4 +145,47 @@ test('the fixture identity fields survive parsing', () => {
   assert.equal(parsed.value.sessionId, SESSION)
   assert.equal(parsed.value.items[0]?.key.participant, '222222222222@s.whatsapp.net')
   assert.equal(parsed.value.items[0]?.key.remoteJidAlt, '444444444444@lid')
+})
+
+test('accepts valid optional senderContactName and chatTitle and rejects malformed values', () => {
+  const withMetadata = envelope([{
+    ...clone(item({ text: '@ai hi' })),
+    senderContactName: 'Alice Saved',
+    chatTitle: 'Ops Group',
+  }])
+  const parsed = parseHandoffEnvelope(clone(withMetadata))
+  assert.deepEqual(parsed, { ok: true, value: withMetadata })
+
+  const maxLen = 'a'.repeat(MAX_ITEM_METADATA_CHARS)
+  assert.equal(
+    parseHandoffEnvelope(clone(envelope([{
+      ...clone(item({ text: '@ai hi' })),
+      chatTitle: maxLen,
+    }]))).ok,
+    true,
+  )
+
+  const absent = parseHandoffEnvelope(clone(envelope([item()])))
+  assert.equal(absent.ok, true)
+  if (absent.ok) {
+    assert.equal('senderContactName' in absent.value.items[0]!, false)
+    assert.equal('chatTitle' in absent.value.items[0]!, false)
+  }
+
+  const invalidCases: unknown[] = [
+    envelope([{ ...clone(item()), senderContactName: '' }]),
+    envelope([{ ...clone(item()), senderContactName: '   ' }]),
+    envelope([{ ...clone(item()), senderContactName: 'bad\nname' }]),
+    envelope([{ ...clone(item()), senderContactName: 'x'.repeat(MAX_ITEM_METADATA_CHARS + 1) }]),
+    envelope([{ ...clone(item()), chatTitle: '' }]),
+    envelope([{ ...clone(item()), chatTitle: 'bad\tname' }]),
+    envelope([{ ...clone(item()), chatTitle: 'x'.repeat(MAX_ITEM_METADATA_CHARS + 1) }]),
+    { ...clone(envelope([item()])), items: [{ ...clone(item()), senderContactName: 123 }] },
+    { ...clone(envelope([item()])), items: [{ ...clone(item()), chatTitle: null }] },
+    envelope([{ ...clone(item({ kind: 'unsupported', text: null })), chatTitle: 'Ops Group' }]),
+    envelope([{ ...clone(item({ key: { fromMe: true }, text: '@ai hi' })), senderContactName: 'Alice' }]),
+  ]
+  for (const value of invalidCases) {
+    assert.deepEqual(parseHandoffEnvelope(value), { ok: false, code: 'invalid_shape' })
+  }
 })

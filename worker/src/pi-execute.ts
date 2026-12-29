@@ -97,7 +97,7 @@ class PlanError extends Error {
 }
 
 function parseArgs(tool: OpName, value: unknown): Record<string, string> {
-  if (value === undefined) return {}
+  if (value === undefined) value = {}
   if (!isRecord(value)) throw new PlanError('invalid_args')
   const args: Record<string, string> = {}
   for (const [key, raw] of Object.entries(value)) {
@@ -362,8 +362,18 @@ export const EXECUTE_PARAMETERS = {
         properties: {
           id: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,23}$' },
           tool: { type: 'string', enum: [...OP_NAMES] },
-          args: { type: 'object', additionalProperties: { type: 'string', maxLength: MAX_ARG_VALUE_CHARS } },
-          refs: { type: 'object', additionalProperties: { type: 'string', maxLength: MAX_REF_CHARS } },
+          args: {
+            type: 'object', additionalProperties: false,
+            properties: {
+              date: { type: 'string', pattern: DATE.source },
+              topic: { type: 'string', minLength: 1, maxLength: 100 },
+              query: { type: 'string', minLength: 2, maxLength: 100 },
+            },
+          },
+          refs: {
+            type: 'object', additionalProperties: false,
+            properties: { url: { type: 'string', maxLength: MAX_REF_CHARS } },
+          },
         },
       },
     },

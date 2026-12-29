@@ -97,7 +97,12 @@ export async function startLocalPreview(token: string) {
 
   try {
     const db = await mf.getD1Database('DB', 'work')
-    for (const migration of ['0005_work_jobs', '0006_work_retention_index', '0007_group_tool_usage', '0008_work_pi', '0009_work_pi_history', '0010_work_pi_context', '0011_work_pi_canary', '0012_work_pi_resources', '0013_work_pi_google_gemma', '0014_work_pi_admission_alerts']) {
+    for (const migration of [
+      '0005_work_jobs', '0006_work_retention_index', '0007_group_tool_usage',
+      '0008_work_pi', '0009_work_pi_history', '0010_work_pi_context', '0011_work_pi_canary',
+      '0012_work_pi_resources', '0013_work_pi_google_gemma', '0014_work_pi_admission_alerts',
+      '0015_work_pi_reactions', '0016_work_pi_failures',
+    ]) {
       const sql = await readFile(new URL('../migrations/' + migration + '.sql', import.meta.url), 'utf8')
       const statements = unstable_splitSqlQuery(sql)
       await db.batch(statements.map(statement => db.prepare(statement)))

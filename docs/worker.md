@@ -183,26 +183,25 @@ the original trigger key through private `messages.react` under the same gates a
 Preview, synthetic and completed replay jobs skip this path. Each step has a distinct
 idempotency key. Reactions can replace a personal reaction from the linked account.
 
-The first admission starts 🌑 concurrently with history capture, before the job
-object starts inference. Only the admission winner starts reactions. Trigger,
-preview, duplicate and budget checks still apply. Even a fast completion waits
-for the first reaction before replacing it, without delaying the text reply.
+The durable job starts 🌑 concurrently with history capture, before inference. Duplicate
+runs share the active job, and completed replays, previews and synthetic jobs do not react.
 
-Advance every two seconds through 🌘 🌗 🌖 🌕 🌔 🌓 🌒, repeating
-until 30 seconds. Skip busy frames and hold the last moon after the cap. Leave ✨ after
-a confirmed send, 🥀 on failure and ⏱️ on model or harness timeout. Clear the moon for
-unknown delivery. The final request waits for any outstanding moon. Reactions are
-best effort. A crash, lost link or closed gate can leave the last reaction in place.
+Advance every two seconds through 🌘 🌗 🌖 🌕 🌔 🌓 🌒, repeating for up to
+30 seconds. Skip busy frames. Once the reply is ready and passes dispatch checks, stop
+the animation, wait for any in-flight frame, and ask the Bridge to apply ✨ before
+sending the text. Work allows up to 750 ms for this sequence and proceeds with the
+reply if the reaction fails or runs out of time. WhatsApp controls phone display timing.
+Leave ✨ after a confirmed send, use 🥀 on failure and ⏱️ on model or harness
+timeout, and clear the reaction if text delivery is uncertain. A crash, lost link or
+closed gate can leave the last reaction in place.
 
-Migration `0015` adds a daily counter. Reserve two slots for the first moon and outcome,
-then one per extra frame, up to 16 per job and 32 per UTC day, separate from text sends.
-Exhaustion skips additional frames or new animations. Each reservation uses one D1
-statement, up to 128 estimated writes/day and one integer per daily usage row.
-At 160 KiB per attempt allow 5 MiB/day (155 MiB per 31 days) extra bridge egress.
-With one small echo per attempt, estimate 96 Queue operations, under 200 Worker and
-200 DO requests, and about 80 GB-s at 128 MiB and 20 seconds per relay attempt,
-before retries and other echoes. No additional AI calls or neurons. Allow for seven
-days of bridge receipts and verify combined usage before enabling.
+Migration `0015` adds a daily usage counter. It records two attempts for the first moon
+and outcome and one per extra frame, up to 16 per job, with no reaction-specific daily
+ceiling. Correcting an attempted ✨ uses one additional reservation. Each reservation
+charges four estimated writes to the shared Work D1 budget.
+Estimate bridge egress at up to 160 KiB per attempt and Queue load at three operations
+per small echo before retries. Reactions use no AI calls or neurons. Allow for seven days
+of bridge receipts and verify combined usage before rollout.
 
 ## Reply path
 
@@ -340,15 +339,25 @@ D1's five-term compound `SELECT` limit. The extra legacy rollback lookup uses on
 
 A private SQLite Durable Object owns each Pi run and its transcript. Live and preview objects
 use distinct names. Pi accepts one operation and runs up to three model stages
-(`PI_MODEL_STAGES=3`): an initial Gemma completion and up to two follow-up completions after
-model tool calls. It caps input at 2,000 prompt characters and requests up to 256 output tokens.
+(`PI_MODEL_STAGES=3`): an initial Gemma completion and up to two follow-up stages for
+tool results or recovery. It caps input at 2,000 prompt characters and requests up to 256 output tokens.
 Workers AI pins `@cf/google/gemma-4-26b-a4b-it`, caps each serialized request at
 12,288 bytes, waits up to ten seconds and disables provider output storage. The main model is offered only two typed tools, `load_skill` and
-`execute`; the final stage has no callable tools. Model text carrying raw control markup such
+`execute`, with the same prompt and JSON schemas across providers. Available operations
+follow the job's capability gates and history claim. Simple conversation can finish
+directly. The final stage and public-result synthesis have no callable tools.
+Model text carrying raw control markup such
 as tool-call tokens is rejected as `pi_invalid_model_output` instead of becoming a reply.
 Preview and production use the same model,
 prompts, context, skills, tools, budgets and follow-up semantics; a preview only captures
 the effect instead of dispatching it.
+
+Pi gives the handoff's harness up to 23 seconds from Work admission processing, with
+inference ending up to 500 ms earlier so the harness can settle. This leaves time to
+store the result before Queue's 25-second handoff timeout. A harness wait timeout
+stores a terminal `pi_model_timeout` before canceling the operation. A late completion
+cannot dispatch a reply, and replay returns the same stored failure. If the deadline
+expires during a relay attempt, the job records an uncertain outcome for reconciliation.
 
 The DO commits a distinct attempt marker for each model stage before the atomic shared
 D1 reservation and before model I/O. Each Workers AI call reserves using the serialized
@@ -369,7 +378,8 @@ relay with a stable idempotency key. An ambiguous send settles as `reconcile` wi
 relay failure code. A closed gate leaves it at `ready` with the fixed channel code (including
 `relay_budget_exhausted` or `mutations_disabled`) and can notify the operator. Pi checks the
 budget and canary gate before persisting its send marker and makes at most one relay attempt
-per job.
+per job. If live dispatch is allowed and the relay sender cannot be configured, the result
+is `ready` with `relay_unconfigured`.
 
 Transcripts and captured effects expire after 24 hours from admission. Expired reads withhold
 content immediately. The hourly Work cron purges the DO's SQLite state and retains content-free
@@ -397,18 +407,16 @@ through the existing `execute` operation.
 Google can request a single validated `load_skill` or `execute` call where the stage
 allows tools. Pi executes it locally. A follow-up requiring the native tool transcript
 uses Workers AI because Pi does not forward the Google model parts or thought
-signatures. Public search synthesis can use a fresh Google request with flattened
-tool results as bounded reference data. The final stage has no callable tools.
+signatures. Synthesis with exclusively public tool results can use a fresh Google request with
+flattened results as bounded reference data. Mixed or private tool results stay on
+Workers AI. The final stage has no callable tools.
 
-A closed gate, absent key, privacy rejection, quota denial, timeout, invalid output
+A closed gate, absent key, privacy rejection, quota denial, timeout, invalid text output
 or request over 4 KiB falls back to one metered Workers AI call within the same durable
 stage attempt. An expired attempt closes before Workers AI fallback. Oversize requests
-and privacy rejections reach neither Google nor its
-usage ledger. Only Google quota and rate-limit failures trigger the Google budget alert.
-With all features enabled, fixed system, skill and tool instructions use about 3.3 KiB
-of the 4 KiB serialized request ceiling. Roughly 800 bytes remain for the request,
-history, conversation and tool results. Most rich-context turns therefore fall back
-to Workers AI by design to keep Google usage within the zero-cost limits.
+and privacy rejections reach neither Google nor its usage ledger. Only Google quota
+and rate-limit failures trigger the Google budget alert. The 4 KiB cap includes the
+system prompt and declarations, so richer context can be routed to Workers AI.
 
 The existing D1 ledger atomically reserves one call per Google request before I/O.
 It allows two calls per rolling minute and 30 per Pacific day, including failed calls.
@@ -528,7 +536,15 @@ name, optional closed string `args` and optional `refs`. Model input is data onl
 evaluated as code. The serialized plan is capped at 4,096 bytes and the final JSON output at
 8,192 bytes. Operations run in topological order; up to three independent operations run in
 parallel. Invalid plans, unknown tools, cycles, invalid arguments, unauthorized references
-and oversized output return structured errors without executing unsafe work.
+are rejected before any operation runs. Per-operation failures and oversized outputs
+are reported as structured errors.
+
+An invalid provider function call is discarded before it enters the tool transcript.
+Pi can claim one remaining model stage for a tool-free Workers AI synthesis using the
+original request and available reference data, including prior valid results. That call
+uses the current stream and job deadlines and the shared reservation. It cannot retry
+again or dispatch a separate reply. A rejected reservation, expired deadline or
+unsuccessful synthesis uses the existing failure path.
 
 | `execute` operation | Arguments | Behavior |
 | --- | --- | --- |
@@ -559,7 +575,7 @@ They return up to four chronological excerpts of at most 110 code points. Result
 Coverage identifies the actual span of the returned excerpts or the searched window when
 nothing matched. Failed or unavailable retrieval returns a coverage message. Retrieval has a
 1.8-second wait; public fetches have a 3.5-second wait. `execute` operations are bounded by
-the job's 24-second harness wait.
+the job's harness deadline.
 
 Plain references to this chat or the conversation above can receive recent excerpts as
 structured reference data on the initial call when history is enabled. Requests with a
@@ -602,6 +618,35 @@ archive or cross-chat memory. Preview and production share the same model, promp
 skills, tools, budgets and follow-up semantics; preview captures the WhatsApp side effect
 instead of sending it.
 
+### Pi failure diagnostics
+
+When a Pi job reaches `failed`, Work writes its diagnostic to
+`work_pi_jobs.failure_detail` in the same D1 update as the job state. The private
+JSON field is capped at 512 UTF-8 bytes and records the stage, stable code and message,
+with the inference provider and model turn when available. Oversized diagnostics use
+a compact fixed summary so the terminal state update can still commit. When Google Gemma
+fails and Workers AI also fails in that turn, `primary` retains the Google cause.
+Google HTTP failures record the status and preserve recognized provider wording
+verbatim. Other unrecognized error text is replaced with a fixed description.
+The diagnostic excludes response payloads, exception stacks, credentials and chat
+content. Preview responses continue to expose only the stable failure code. Tool
+rejection and successful recovery logs carry only the provider, model turn and a fixed
+validation reason. Google preflight skips for privacy, request size, native transcript
+or the Pacific day boundary use a separate event. Authenticated synthetic previews also
+log the Google HTTP status, a fixed error category or finish reason, and a fixed
+fallback code when applicable. A preview stage adds at most two such lines. At the
+30-call daily Google cap, plus up to 120 preview requests, allow under 1 MiB/day
+of additional log ingestion at 1 KiB per enriched line. The diagnostics add no
+model calls, relay egress, storage rows, or requests.
+
+The diagnostic follows existing Pi job-row retention. Migration
+`0016_work_pi_failures.sql` adds a nullable column, so existing terminal jobs
+have a null diagnostic. Apply it before releasing this Work build.
+The D1 update adds no row writes or requests. At 2,000 failed jobs per day,
+31 days of diagnostics would add up to 32 MB of D1 field data before storage
+overhead. There are no additional Worker or DO requests, Queue operations,
+DO duration, AI calls or bridge egress.
+
 ### Pi free-tier projection
 
 Trusted Queue handoffs retain the bounded 64 KiB body and five-item limit. Pi skips
@@ -632,6 +677,21 @@ For the same 500-event scenario, even 2,000 legacy jobs add 24,000 estimated wri
 plus 2,000 for envelopes and up to 2,000 for the daily retention batch. Allow roughly
 36,000 combined daily D1 writes and roughly 60 MiB of additional legacy D1 storage at
 30-day retention. The capped scenarios share the same D1 and AI ledgers.
+
+Pi failure diagnostics reuse the existing D1 state update and DO failure record,
+adding no row operations, requests, model calls, Queue operations or relay egress.
+At 175 jobs/day, 31 days of rows and up to 480 expired jobs waiting for cleanup,
+the additional D1 diagnostic payload is about 3 MiB if every job fails. Google
+HTTP error inspection reads up to 2 KiB per response within the existing provider
+deadline, at most 60 KiB/day of parsed error bodies at the daily call cap.
+
+Recovery uses at most one of the existing stage slots per job. At 175 jobs/day it
+can add up to 175 Workers AI calls and one D1 ledger write and DO attempt marker per
+call. Each call reserves at most 129 neurons within the shared 9,000/day limit. Up to
+ten seconds of extra inference per job is about 219 GB-s/day at 128 MiB within the
+60-second job estimate above. Recovery adds no Google calls, Queue operations,
+Worker ingress, DO RPCs or bridge egress. With up to five skip and rejection log
+lines per job at 1 KiB per line, allow under 1 MiB/day of additional logs.
 
 The maximum reservations are local application ceilings. Verify account-wide usage, hosted
 CPU, object duration, storage and provider terms before enabling more traffic.
@@ -684,6 +744,35 @@ job, AI or Pi relay reservation. The hourly cron prunes expired alert claims eve
 alert gate is disabled. WhatsApp text supports formatting and emojis. Text color is
 unavailable. Alerts carry severity, available usage and limit, reset window and action
 without chat content.
+
+With both `WORK_OPERATOR_ALERTS_ENABLED=true` and
+`WORK_PI_FAILURE_ALERTS_ENABLED=true`, live Pi jobs that fail, stop with an explicit
+delivery error, or need delivery reconciliation can send a private alert to the same
+verified self-chat. The failure gate defaults off and accepts only the exact value
+`true`. Budget alerts use the operator alert gate alone. The failure alert
+shows a single-line trigger excerpt of up to 160 characters, who invoked Pi, the DM or
+group label, handoff time in IST, an explanation, an action and a fixed diagnostic code.
+Saved contact names and group titles are used when supplied. Otherwise Work uses the
+available phone number, group identifier or a generic label. An outgoing trigger is
+labelled “You”. Formatting controls and links are removed from the excerpts and labels.
+Delivery reconciliation asks the operator to check the original chat before trying again.
+
+Only the live terminal-state update winner can attempt this alert. Captured and synthetic
+previews, intentional reply suppression, and transient handoff errors still eligible for
+Queue retry do not emit private request alerts. The authenticated synthetic preview
+also suppresses immediate budget alert sends. The trusted relay session must match the
+trigger session. Claims store an opaque job fingerprint and share the existing
+eight-attempt UTC daily cap with budget alerts. Alert bodies are composed for the private
+relay call only and are excluded from Work logs, the alert ledger and model history.
+The alert echo is ignored by Pi and the legacy fallback. Sending is best effort and
+does not alter the job outcome or retry decision.
+
+At the 175-job/day Pi admission limit, this adds up to 175 session lookups and 175 claim
+queries per day. Each claim examines at most eight rows for the current day and one
+indexed prior-day key. The shared cap keeps claim writes, relay requests, Queue echoes,
+relay DO work, egress and retention within the existing
+[alert traffic projection](#pi-free-tier-projection). No additional inference or DO
+storage is required.
 
 The group creation tool adds no queue operation and no model call. At its 50/day cap it adds
 at most 100 internal Worker requests, one private relay request and one D1 usage write per

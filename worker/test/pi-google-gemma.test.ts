@@ -1,7 +1,8 @@
+import type { TranscriptContext } from '@earendil-works/pi-ai'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { reserveGoogleGemma, runGoogleGemma } from '../src/pi-google-gemma.ts'
-import { preparePiModel } from '../src/pi-model.ts'
+import { preparePiModel, runPiModel } from '../src/pi-model.ts'
 import { sqliteDb } from './support.ts'
 
 const scope = ['synthetic-test-session', '122222222222@s.whatsapp.net']
@@ -114,10 +115,12 @@ test('Google accepts one declared tool call and rejects malformed tool output', 
   try {
     t.mock.method(Date, 'now', () => Date.parse('2026-12-21T12:00:00Z'))
     const load = { functionCall: { name: 'load_skill', args: { name: 'chat-history' } } }
-    const execute = { functionCall: { name: 'execute', args: { ops: [{ id: 'search', tool: 'public.search' }] } } }
+    const execute = { functionCall: { name: 'execute', args: { ops: [{ id: 'search', tool: 'public.search', args: { query: 'Jupiter facts' } }] } } }
     let parts: object[] = []
+    let googleBody: { systemInstruction: { parts: { text: string }[] }; tools: { functionDeclarations: object[] }[] }
     const provider = t.mock.method(globalThis, 'fetch', async (_url: string, request: RequestInit) => {
       const body = JSON.parse(String(request.body))
+      googleBody = body
       assert.deepEqual(body.tools[0].functionDeclarations.map((tool: { name: string }) => tool.name),
         ['load_skill', 'execute'])
       return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts } }] })
@@ -149,6 +152,22 @@ test('Google accepts one declared tool call and rejects malformed tool output', 
       parts = invalid
       await assert.rejects(runGoogleGemma(env, input, expires(), scope), /^Error: pi_tool_call_rejected$/)
     }
+    let reserved = 0
+    await assert.rejects(runPiModel({
+      async run(_model, request) {
+        const body = request as Pick<typeof input, 'tools' | 'messages'>
+        assert.deepEqual(body.tools.map(({ function: fn }: typeof input.tools[number]) => ({
+          name: fn.name, description: fn.description, parametersJsonSchema: fn.parameters,
+        })), googleBody.tools[0]!.functionDeclarations)
+        assert.equal((body.messages[0] as { content: string }).content, googleBody.systemInstruction.parts[0]!.text)
+        return { choices: [{ message: { tool_calls: [{
+          type: 'function', id: 'call', function: {
+            name: 'execute', arguments: '{"ops":[{"id":"s","tool":"public.search"}]}',
+          },
+        }] } }] }
+      },
+    }, input, async () => { reserved++ }), { message: 'pi_tool_call_rejected', reason: 'invalid_args' })
+    assert.equal(reserved, 1)
     assert.equal(provider.mock.callCount(), 6)
   } finally {
     raw.close()
@@ -172,7 +191,7 @@ test('Google synthesizes public results with no callable tools in a fresh reques
       DB: db, AI: { async run() { throw new Error('unexpected') } },
       WORK_PI_GOOGLE_GEMMA_ENABLED: 'true', WORK_PI_GOOGLE_GEMMA_API_KEY: 'fixture-key',
     }
-    const input = preparePiModel({ messages: [
+    const messages: TranscriptContext['messages'] = [
       { role: 'user', content: request, timestamp: 1 },
       {
         role: 'assistant', api: 'workers-ai-binding', provider: 'cloudflare-workers-ai', model: 'fixture',
@@ -189,10 +208,42 @@ test('Google synthesizes public results with no callable tools in a fresh reques
         role: 'toolResult', toolCallId: 'search', toolName: 'execute',
         content: [{ type: 'text', text: result }], isError: false, timestamp: 3,
       },
-    ] }, 'Answer succinctly.', ['execute', 'load_skill'], request)
+    ]
+    const input = preparePiModel({ messages }, '', ['execute', 'load_skill'], request)
     assert.deepEqual(await runGoogleGemma(env, input, expires(), scope), [{ type: 'text', text: result }])
+    const assistant = messages[1]!
+    assert.equal(assistant.role, 'assistant')
+    const call = assistant.content[0]!
+    assert.equal(call.type, 'toolCall')
+    assert.ok(Array.isArray(call.arguments.ops))
+    call.arguments.ops.push({ id: 'history', tool: 'history.recent' })
+    const mixed = preparePiModel({ messages }, '', ['execute', 'load_skill'], request)
+    assert.equal(mixed.tools.length, 0)
+    await assert.rejects(runGoogleGemma(env, mixed, expires(), scope), {
+      reason: 'native_tool_transcript',
+    })
     assert.equal(provider.mock.callCount(), 1)
     assert.equal(raw.prepare('SELECT calls FROM work_pi_google_usage').get()?.calls, 1)
+  } finally {
+    raw.close()
+  }
+})
+
+test('Google synthetic diagnostics emit fixed HTTP categories without the response message', async t => {
+  const { db, raw } = sqliteDb()
+  try {
+    t.mock.method(Date, 'now', () => Date.parse('2026-12-21T12:00:00Z'))
+    t.mock.method(globalThis, 'fetch', async () => Response.json({
+      error: { status: 'INVALID_ARGUMENT', message: 'Rejected parametersJsonSchema: private synthetic fixture' },
+    }, { status: 400 }))
+    const env = {
+      DB: db, AI: { async run() { throw new Error('unexpected') } },
+      WORK_PI_GOOGLE_GEMMA_ENABLED: 'true', WORK_PI_GOOGLE_GEMMA_API_KEY: 'fixture-key',
+    }
+    const observed: [number, string][] = []
+    await assert.rejects(runGoogleGemma(env, prepared('Hello'), expires(), scope,
+      (status, code) => observed.push([status, code])), /pi_google_unavailable/)
+    assert.deepEqual(observed, [[400, 'function_schema']])
   } finally {
     raw.close()
   }

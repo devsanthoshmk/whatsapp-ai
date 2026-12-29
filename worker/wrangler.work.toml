@@ -77,6 +77,7 @@ MAX_JOBS_PER_DAY = "2000"
 
 # Configure the verified own-number JID privately as WORK_OPERATOR_ALERT_JID.
 WORK_OPERATOR_ALERTS_ENABLED = "false"
+WORK_PI_FAILURE_ALERTS_ENABLED = "false"
 # Hard cap for the private groups.create tool. Each relay attempt, including a replay or a
 # failed attempt, reserves one usage row before the call.
 MAX_GROUP_TOOLS_PER_DAY = "50"

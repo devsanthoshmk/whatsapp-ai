@@ -1,3 +1,4 @@
+import type { PiFailure } from './pi-failure.ts'
 import type { HandoffKey } from './envelope.ts'
 import type { PiHistoryContext } from './pi-history.ts'
 
@@ -28,8 +29,10 @@ export interface PiRunInput {
   jobId: string
   text: string
   expiresAt: number
+  deadline?: number
   canaryFingerprint?: string
   history?: PiHistoryContext
+  historyText?: string
   conversation?: PiConversationScope
 }
 
@@ -44,7 +47,7 @@ export interface PiMutation {
   input: { jid: string; text: string }
 }
 
-export type PiMutationOutcome = 'captured' | 'disabled' | 'sent' | 'failed' | 'unknown'
+export type PiMutationOutcome = 'captured' | 'disabled' | 'sent' | 'failed' | 'unknown' | 'timed_out'
 
 export interface PiEffectDispatcher {
   dispatch(intent: PiMutation): Promise<PiMutationOutcome>
@@ -54,6 +57,7 @@ export interface PiRunResult {
   state: PiJobState
   effects?: PiMutation[]
   failureCode?: string
+  failure?: PiFailure
 }
 
 export interface PiJobStub {

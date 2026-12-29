@@ -4,8 +4,7 @@ import { test } from 'node:test'
 import type { PiRunInput } from '../src/pi-contract.ts'
 import { startReactions } from '../src/pi-reactions.ts'
 import type { WorkEnv } from '../src/types.ts'
-import { handlePiHandoff } from '../src/pi-admission.ts'
-import { CHAT, SESSION, envelope, item, sqliteDb } from './support.ts'
+import { CHAT, SESSION, item, sqliteDb } from './support.ts'
 
 function fixture() {
   const { db, raw } = sqliteDb()
@@ -40,7 +39,8 @@ test('reverse moons repeat every 16 seconds, stop at 30 seconds and leave a sing
     if (i < 15) await t.waitFor(() => assert.equal(calls.length, i + 1), { interval: 2 })
     t.mock.timers.tick(2000)
   }
-  await finish({ state: 'replied' })
+  await finish.beforeReply(Infinity)
+  await finish.finish({ state: 'replied' })
   t.mock.timers.tick(4000)
   assert.equal(calls.map(c => c.text).join(''), '🌑🌘🌗🌖🌕🌔🌓🌒🌑🌘🌗🌖🌕🌔🌓✨')
   assert.equal(ids.size, calls.length)
@@ -72,7 +72,7 @@ test('final status waits for an in-flight moon and survives a failed reaction re
     } }
     const finish = startReactions(env, input)!
     await entered.promise
-    const done = finish({ state: 'failed', failureCode })
+    const done = finish.finish({ state: 'failed', failureCode })
     await setImmediate()
     assert.equal(calls.length, 1)
     release.resolve()
@@ -81,12 +81,13 @@ test('final status waits for an in-flight moon and survives a failed reaction re
   }
 })
 
-test('reaction cap leaves the reply budget untouched and reserves the outcome first', async () => {
+test('reactions continue past 32 daily attempts without spending the reply budget', async () => {
   const { env, input, calls, raw } = fixture()
   for (let i = 0; i < 17; i++) {
-    await startReactions(env, { ...input, jobId: input.jobId + i })!({ state: 'replied' })
+    await startReactions(env, { ...input, jobId: input.jobId + i })!.beforeReply(Infinity)
   }
-  assert.equal(calls.length, 32)
+  assert.equal(calls.length, 34)
+  assert.equal(raw.prepare('SELECT pi_reactions FROM work_daily_usage').get()?.pi_reactions, 34)
   assert.equal(raw.prepare('SELECT pi_relay_bytes FROM work_daily_usage').get()?.pi_relay_bytes, 0)
 })
 
@@ -98,40 +99,40 @@ test('group and linked-ID triggers keep their original participant and addressin
     const { env, input, calls } = fixture()
     const triggerKey = item({ key }).key
     const scope = { ...input.scope, chatJid: key.remoteJidAlt ?? key.remoteJid }
-    await startReactions(env, { ...input, scope, triggerKey })!({ state: 'replied' })
+    await startReactions(env, { ...input, scope, triggerKey })!.beforeReply(Infinity)
     assert.deepEqual(calls[0].key, { ...key, id: triggerKey.id, fromMe: false })
   }
 })
 
-test('first moon reaches the relay while history is blocked, and replay stays silent', async t => {
-  const { env, calls } = fixture()
-  const history = Promise.withResolvers<void>()
-  const prepare = env.DB.prepare.bind(env.DB)
-  env.WORK_PI_HISTORY_ENABLED = 'true'
-  env.DB.prepare = sql => {
-    const statement = prepare(sql)
-    if (!sql.includes('INSERT INTO work_pi_history')) return statement
-    return { ...statement, bind() { return this }, async run() {
-      await history.promise
-      return { meta: { changes: 0 } }
-    }, first: statement.first, all: statement.all }
+test('success waits for an in-flight moon and clears on uncertain reply delivery', async t => {
+  const { env, input, calls } = fixture()
+  const moon = Promise.withResolvers<void>()
+  const fetch = env.RELAY!.fetch
+  env.RELAY!.fetch = async (url, init) => {
+    const response = await fetch(url, init)
+    if (JSON.parse(String(init?.body)).text === '🌑') await moon.promise
+    return response
   }
-  let runs = 0
-  env.PI_JOBS = { getByName: () => ({
-    async run() { runs++; return { state: 'replied' as const } },
-    async results() { return null },
-    async purge() {},
-  }) }
-  const request = envelope([item({ text: '@AI test' })], { receivedAt: Date.now() })
-  const pending = handlePiHandoff(env, request)
-  try {
-    await t.waitFor(() => assert.equal(calls[0]?.text, '🌑'))
-    assert.equal(runs, 0)
-  } finally {
-    history.resolve()
+  const reactions = startReactions(env, input)!
+  await t.waitFor(() => assert.equal(calls[0]?.text, '🌑'))
+  const ready = reactions.beforeReply(Infinity)
+  await setImmediate()
+  assert.deepEqual(calls.map(call => call.text), ['🌑'])
+  moon.resolve()
+  await ready
+  assert.deepEqual(calls.map(call => call.text), ['🌑', '✨'])
+  await reactions.finish({ state: 'reconcile', failureCode: 'outcome_unknown' })
+  assert.deepEqual(calls.map(call => call.text), ['🌑', '✨', ''])
+})
+
+test('a stalled success reaction only waits for the reaction timeout', async () => {
+  const { env, input } = fixture()
+  const fetch = env.RELAY!.fetch
+  env.RELAY!.fetch = async (url, init) => {
+    if (JSON.parse(String(init?.body)).text === '✨') return new Promise(() => {})
+    return fetch(url, init)
   }
-  await pending
-  await handlePiHandoff(env, request)
-  assert.deepEqual(calls.map(c => c.text), ['🌑', '✨'])
-  assert.equal(runs, 1)
+  const reactions = startReactions(env, input)!
+  await reactions.beforeReply(Infinity)
+  await reactions.finish({ state: 'replied' })
 })

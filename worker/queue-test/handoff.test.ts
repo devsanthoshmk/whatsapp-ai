@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  MAX_HANDOFF_BYTES, MAX_HANDOFF_ITEMS, MAX_HANDOFF_TEXT_CHARS, MAX_HANDOFF_TOTAL_ITEMS,
-  normalizeForWork,
+  MAX_HANDOFF_BYTES, MAX_HANDOFF_ITEMS, MAX_HANDOFF_METADATA_CHARS, MAX_HANDOFF_TEXT_CHARS,
+  MAX_HANDOFF_TOTAL_ITEMS, normalizeForWork,
 } from './handoff.ts'
 import type { HandoffEnvelope } from './handoff.ts'
 import { encode, envelope, receivedEvents } from './test-support.ts'
@@ -228,4 +228,162 @@ test('the handoff key carries only the documented identity fields', async () => 
     'fromMe', 'id', 'participant', 'participantAlt', 'remoteJid', 'remoteJidAlt',
   ])
   assert.ok(!JSON.stringify(handoff).includes('secret'))
+})
+
+test('forwards optional senderContactName and chatTitle only for possible triggers and never pushName', async () => {
+  const [handoff] = await values(encode(upsert([
+    {
+      key: { remoteJid: '12345-6789@g.us', fromMe: false, id: 'm1', participant: '1@s.whatsapp.net' },
+      message: { conversation: '@Assist status?' },
+      pushName: 'Untrusted Push',
+      senderContactName: '  Alice\nSaved  ',
+      chatTitle: 'Ops\tGroup',
+    },
+    {
+      key: { remoteJid: '1@s.whatsapp.net', fromMe: false, id: 'm2' },
+      message: { conversation: 'regular chat' },
+      pushName: 'Untrusted Push',
+      senderContactName: 'Should Omit',
+      chatTitle: 'Should Omit',
+    },
+    {
+      key: { remoteJid: '1@s.whatsapp.net', fromMe: true, id: 'm3' },
+      message: { conversation: '@ai note to self' },
+      senderContactName: 'Wrong Outgoing Sender',
+      chatTitle: 'Alice Saved',
+    },
+    {
+      key: { remoteJid: '1@s.whatsapp.net', fromMe: false, id: 'm4' },
+      message: { conversation: '@ai check push only' },
+      pushName: 'Only Push Name',
+      senderContactName: 42,
+      chatTitle: 'x'.repeat(MAX_HANDOFF_METADATA_CHARS - 1) + '😀z',
+    },
+    {
+      key: { remoteJid: '1@s.whatsapp.net', fromMe: false, id: 'm5' },
+      message: { conversation: '@ai empty metadata' },
+      senderContactName: '\n\t\u0000',
+      chatTitle: '',
+    },
+  ])), 5)
+  assert.equal(handoff?.items[0]?.senderContactName, 'Alice Saved')
+  assert.equal(handoff?.items[0]?.chatTitle, 'Ops Group')
+  assert.equal('senderContactName' in handoff!.items[1]!, false)
+  assert.equal('chatTitle' in handoff!.items[1]!, false)
+  assert.equal('senderContactName' in handoff!.items[2]!, false)
+  assert.equal(handoff?.items[2]?.chatTitle, 'Alice Saved')
+  assert.equal('senderContactName' in handoff!.items[3]!, false)
+  assert.equal(handoff?.items[3]?.chatTitle, 'x'.repeat(MAX_HANDOFF_METADATA_CHARS - 1))
+  assert.equal('senderContactName' in handoff!.items[4]!, false)
+  assert.equal('chatTitle' in handoff!.items[4]!, false)
+})
+
+test('unsupported media captions with trigger text never forward metadata', async () => {
+  const [handoff] = await values(encode(upsert([
+    {
+      key: { remoteJid: '12345-6789@g.us', fromMe: false, id: 'u1', participant: '1@s.whatsapp.net' },
+      message: { imageMessage: { caption: '@ai describe' } },
+      senderContactName: 'Alice Saved',
+      chatTitle: 'Ops Group',
+    },
+    {
+      key: { remoteJid: '12345-6789@g.us', fromMe: false, id: 'u2', participant: '1@s.whatsapp.net' },
+      message: { videoMessage: { caption: '@assist clip' } },
+      senderContactName: 'Alice Saved',
+      chatTitle: 'Ops Group',
+    },
+    {
+      key: { remoteJid: '12345-6789@g.us', fromMe: false, id: 'u3', participant: '1@s.whatsapp.net' },
+      message: { conversation: '   ' },
+      senderContactName: 'Alice Saved',
+      chatTitle: 'Ops Group',
+    },
+  ])), 3)
+  assert.deepEqual(handoff?.items.map(item => [item.kind, item.text]), [
+    ['unsupported', null],
+    ['unsupported', null],
+    ['unsupported', null],
+  ])
+  for (const item of handoff?.items ?? []) {
+    assert.equal('senderContactName' in item, false)
+    assert.equal('chatTitle' in item, false)
+  }
+})
+
+test('optional metadata cannot shift chunk boundaries, envelope ids, keys, or cause too_large', async () => {
+  const baseText = '@ai ' + '\u0001'.repeat(MAX_HANDOFF_TEXT_CHARS - 4)
+  const envelopeId = '00000000-0000-4000-8000-000000000099'
+  const withoutMetaMessages = Array.from({ length: 5 }, (_, index) => ({
+    key: { remoteJid: 'a@s.whatsapp.net', fromMe: false, id: 'near' + index },
+    message: { conversation: baseText },
+  }))
+  const baseChunks = await values(
+    encode(envelope('messages.upsert', { type: 'notify', messages: withoutMetaMessages }, { id: envelopeId })),
+    5,
+  )
+  // Force chunk 0 just under MAX_HANDOFF_BYTES without metadata by padding key IDs (each <= 512).
+  let remaining = MAX_HANDOFF_BYTES - new TextEncoder().encode(JSON.stringify(baseChunks[0])).byteLength - 10
+  const tightMessages = withoutMetaMessages.map(message => {
+    const add = Math.max(0, Math.min(remaining, 512 - message.key.id.length))
+    remaining -= add
+    return { ...message, key: { ...message.key, id: message.key.id + 'k'.repeat(add) } }
+  })
+  const tightBase = await values(
+    encode(envelope('messages.upsert', { type: 'notify', messages: tightMessages }, {
+      id: envelopeId,
+      receivedAt: 1_700_000_000_000,
+    })),
+    5,
+  )
+  const tightBytes = new TextEncoder().encode(JSON.stringify(tightBase[0])).byteLength
+  assert.ok(tightBytes <= MAX_HANDOFF_BYTES)
+  assert.ok(tightBytes > MAX_HANDOFF_BYTES - 100)
+
+  const tightMeta = await values(
+    encode(envelope('messages.upsert', {
+      type: 'notify',
+      messages: tightMessages.map(message => ({
+        ...message,
+        senderContactName: 'Alice '.repeat(20),
+        chatTitle: 'Group '.repeat(20),
+      })),
+    }, { id: envelopeId, receivedAt: 1_700_000_000_000 })),
+    5,
+  )
+  assert.equal(tightMeta.length, tightBase.length)
+  assert.deepEqual(tightMeta[0], tightBase[0])
+  assert.equal('senderContactName' in tightMeta[0]!.items[0]!, false)
+  assert.equal('chatTitle' in tightMeta[0]!.items[0]!, false)
+
+  // Retrying the same multi-chunk batch with changed cache metadata keeps identical chunk
+  // counts, envelope IDs, item counts, and message keys.
+  const tenBase = Array.from({ length: 10 }, (_, index) => ({
+    key: { remoteJid: 'a@s.whatsapp.net', fromMe: false, id: 'r' + index },
+    message: { conversation: baseText },
+  }))
+  const tenNoMeta = await values(
+    encode(envelope('messages.upsert', { type: 'notify', messages: tenBase }, { id: envelopeId })),
+    10,
+  )
+  const tenChangedMeta = await values(
+    encode(envelope('messages.upsert', {
+      type: 'notify',
+      messages: tenBase.map((message, index) => ({
+        ...message,
+        senderContactName: index % 2 === 0 ? 'Renamed Alice' : 'S'.repeat(120),
+        chatTitle: 'T'.repeat(120),
+      })),
+    }, { id: envelopeId })),
+    10,
+  )
+  assert.equal(tenChangedMeta.length, tenNoMeta.length)
+  for (let i = 0; i < tenNoMeta.length; i++) {
+    assert.equal(tenChangedMeta[i]?.envelopeId, tenNoMeta[i]?.envelopeId)
+    assert.equal(tenChangedMeta[i]?.itemCount, tenNoMeta[i]?.itemCount)
+    assert.deepEqual(
+      tenChangedMeta[i]?.items.map(item => item.key),
+      tenNoMeta[i]?.items.map(item => item.key),
+    )
+    assert.ok(new TextEncoder().encode(JSON.stringify(tenChangedMeta[i])).byteLength <= MAX_HANDOFF_BYTES)
+  }
 })

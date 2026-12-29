@@ -8,6 +8,7 @@ import { MAX_JOBS_PER_ENVELOPE } from './config.ts'
  */
 export const HANDOFF_VERSION = 1
 export const MAX_ITEM_TEXT_CHARS = 2000
+export const MAX_ITEM_METADATA_CHARS = 120
 
 export type HandoffEvent =
   | 'messages.upsert'
@@ -38,6 +39,8 @@ export interface HandoffItem {
   kind: 'text' | 'unsupported'
   text: string | null
   timestamp: number | null
+  senderContactName?: string
+  chatTitle?: string
 }
 
 export interface WorkEnvelope {
@@ -93,9 +96,17 @@ function parseKey(value: unknown): HandoffKey | undefined {
   }
 }
 
+function optionalMetadataName(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.length > MAX_ITEM_METADATA_CHARS) return null
+  if (value.trim().length === 0 || /[\u0000-\u001f\u007f-\u009f]/.test(value)) return null
+  return value
+}
+
 function parseItem(value: unknown): HandoffItem | undefined {
   if (!isRecord(value)) return
-  if (Object.keys(value).some(key => !['key', 'kind', 'text', 'timestamp'].includes(key))) return
+  if (Object.keys(value).some(key => !['key', 'kind', 'text', 'timestamp',
+    'senderContactName', 'chatTitle'].includes(key))) return
   const key = parseKey(value.key)
   if (!key) return
   if (value.kind !== 'text' && value.kind !== 'unsupported') return
@@ -107,11 +118,18 @@ function parseItem(value: unknown): HandoffItem | undefined {
       value.timestamp < 0)) {
     return
   }
+  const senderContactName = optionalMetadataName(value.senderContactName)
+  const chatTitle = optionalMetadataName(value.chatTitle)
+  if (senderContactName === null || chatTitle === null) return
+  if (value.kind !== 'text' && (senderContactName !== undefined || chatTitle !== undefined)) return
+  if (key.fromMe === true && senderContactName !== undefined) return
   return {
     key,
     kind: value.kind,
     text: typeof value.text === 'string' ? value.text : null,
     timestamp: typeof value.timestamp === 'number' ? value.timestamp : null,
+    ...(senderContactName !== undefined ? { senderContactName } : {}),
+    ...(chatTitle !== undefined ? { chatTitle } : {}),
   }
 }
 

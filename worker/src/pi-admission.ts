@@ -7,15 +7,16 @@ import type { HandoffItem, WorkEnvelope } from './envelope.ts'
 import {
   PI_D1_WRITES_PER_JOB, PI_DO_ROWS_PER_DAY, PI_DO_ROWS_PER_JOB, reservePiResources,
 } from './pi-budget.ts'
-import { isOperatorAlert, reportOperatorBudgets } from './operator-alerts.ts'
+import { isOperatorAlert, reportOperatorBudgets, reportOperatorPiFailure } from './operator-alerts.ts'
+import { formatPiFailureAlert } from './pi-failure-alert.ts'
+import { serializePiFailure } from './pi-failure.ts'
 import { PI_TRANSCRIPT_MS } from './pi-contract.ts'
 import { activePiCanary, piCanaryFingerprint } from './pi-canary.ts'
 import type { PiJobState, PiRunInput, PiRunResult, PiSource } from './pi-contract.ts'
-import { startReactions } from './pi-reactions.ts'
-import { captureHistory } from './pi-history.ts'
 import { effectKeyFor } from './run.ts'
 import type { WorkEnv } from './types.ts'
 
+const PI_HANDOFF_DEADLINE_MS = 23_000
 const MAX_PREVIEW_SECONDS = 1800
 const MAX_SESSIONS_PER_DAY = 5
 const ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -212,6 +213,7 @@ async function runItem(
     jobId: id,
     scope: { sessionId, chatJid, previewId: matched?.id ?? null, source },
     expiresAt: now + PI_TRANSCRIPT_MS,
+    deadline: now + PI_HANDOFF_DEADLINE_MS,
     text: prompt,
     ...(canaryFingerprint !== undefined && { canaryFingerprint }),
   }
@@ -223,6 +225,7 @@ async function runItem(
       scopeHash: contextScope,
       receivedAt,
     }
+    input.historyText = item.text
   }
   if (env.WORK_PI_CONVERSATION_ENABLED === 'true') {
     input.conversation = { scopeHash: contextScope, receivedAt }
@@ -244,28 +247,23 @@ async function runItem(
     }
   }
   const active = row.expires_at > now
-  // Only the admission winner starts a timeline, even during concurrent redelivery.
-  const finish = active && created ? startReactions(env, input) : undefined
-  let result: PiRunResult = { state: 'failed' }
-  try {
-    if (active && input.history) {
-      await captureHistory(env.DB, input.history, id, item.text, now)
+  const result: PiRunResult = active
+    ? await stub.run({ ...input, expiresAt: row.expires_at })
+    : {
+      state: 'failed',
+      failure: { stage: 'job', code: 'pi_attempt_closed', message: 'The Pi job expired before it could run.' },
     }
-    if (active) result = await stub.run({ ...input, expiresAt: row.expires_at })
-  } catch (error) {
-    if (error instanceof Error && error.name === 'TimeoutError') {
-      result = { state: 'failed', failureCode: 'pi_model_timeout' }
-    }
-    throw error
-  } finally {
-    if (finish) {
-      const done = finish(result)
-      if (ctx) ctx.waitUntil(done)
-      else await done
+  const failureDetail = result.state === 'failed' && result.failure ? serializePiFailure(result.failure) : null
+  const updated = await env.DB.prepare("UPDATE work_pi_jobs SET state = ?, failure_detail = ? WHERE id = ? AND state = 'admitted'")
+    .bind(result.state, failureDetail, id).run()
+  if (updated.meta.changes && source === 'bridge' && !matched) {
+    const format = formatPiFailureAlert(result, item, chatJid, receivedAt)
+    if (format) {
+      const report = reportOperatorPiFailure(env, Date.now(), sessionId, id, format)
+      if (ctx) ctx.waitUntil(report)
+      else await report
     }
   }
-  await env.DB.prepare("UPDATE work_pi_jobs SET state = ? WHERE id = ? AND state = 'admitted'")
-    .bind(result.state, id).run()
   return {
     created,
     receipt: {
@@ -301,7 +299,7 @@ async function processPi(
       }
     }
   }
-  if (budgetRejected) {
+  if (budgetRejected && !preview) {
     const report = reportOperatorBudgets(env, now, 'Pi admission')
     if (ctx) ctx.waitUntil(report)
     else await report
@@ -331,9 +329,6 @@ export async function handlePiPreview(request: Request, env: WorkEnv, path: stri
   }
   const now = Date.now()
   if (!await reservePiResources(env, 'preview', now)) {
-    const report = reportOperatorBudgets(env, now, 'Pi preview')
-    if (ctx) ctx.waitUntil(report)
-    else await report
     return json({ code: 'pi_resource_budget' }, 429)
   }
   const raw = await readBoundedJson(request.body, MAX_HANDOFF_BODY_BYTES + 256)
@@ -362,7 +357,6 @@ export async function handlePiPreview(request: Request, env: WorkEnv, path: stri
       hash([envelope.sessionId!, item.key.remoteJid ?? ''])))
     if (scopes.some(scope => scope !== preview.scope_hash)) return json({ code: 'invalid_scope' }, 400)
     const summary = await processPi(env, envelope, now, preview, ctx)
-    if (ctx && summary.created) ctx.waitUntil(reportOperatorBudgets(env, Date.now()))
     return json(summary)
   }
 
@@ -404,7 +398,11 @@ export async function purgePi(env: WorkEnv, now: number): Promise<void> {
 
 /** Protect admitted bridge effects and recently captured traffic across a Pi gate rollback. */
 export async function legacyAfterPi(env: WorkEnv, envelope: WorkEnvelope): Promise<WorkEnvelope | null> {
-  if (!env.PI_JOBS || !envelope.sessionId || envelope.event !== 'messages.upsert') return envelope
+  if (envelope.event !== 'messages.upsert') return envelope
+  const items = envelope.items.filter(item => !isOperatorAlert(item))
+  if (items.length === 0 && envelope.items.length > 0) return null
+  if (items.length !== envelope.items.length) envelope = { ...envelope, items, itemCount: items.length }
+  if (!env.PI_JOBS || !envelope.sessionId) return envelope
   const { sessionId, receivedAt } = envelope
   const identities = await Promise.all(envelope.items.map(async (item, index) => {
     if (!item.key.remoteJid) return { index, scope: null, id: null }

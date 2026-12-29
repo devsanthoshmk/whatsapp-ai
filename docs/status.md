@@ -6,7 +6,110 @@
 
 **Last verified:** 2026-12-29 UTC for the Bridge, Queue and Work rollout.
 
+## Success reaction before reply deployed
+
+Work version `0b0b93e7-fbcb-4b8a-affc-8927f601cd81` serves 100% of traffic with
+the same bindings as its predecessor. Work attempts ✨ before sending reply text.
+Type checking and all 125 Work tests passed, including a relay order check.
+WhatsApp phone display remains unverified. Restore Work
+`13412d88-af43-4337-8566-5355779e5ad2` to roll back.
+
+## Bridge operator alert rollout staged 2026-12-29 UTC
+
+The Bridge recipient guard and optional sender metadata passed type checking and all
+23 Bridge tests. The staged build passed a no-send guard probe on the VM. The live
+Queue bundle was checked to confirm it ignores the optional fields. The egress
+timer, nftables quotas, December ledger and cutoff flags passed preflight.
+
+Activation is blocked on the Cloud Billing precondition. The project reports
+`billingEnabled: true` while both the CLI and the Cloud Billing API report
+`open: false` for its linked account. Account-level free-tier eligibility could
+not be confirmed. The active Bridge service was not restarted. The staged build
+is under `/opt/chat-assist-bridge/operator-alert-20261229.stage`. A verified
+copy of the live artifact is at `/opt/chat-assist-bridge/dist.pre-operator-alert-20261229`
+for rollback after a future activation. Live reconnect and guard verification
+remain pending.
+
+The held Bridge code, tests and contract are on
+[`hold/bridge-operator-alerts-and-metadata`](https://github.com/devsanthoshmk/whatsapp-ai/tree/hold/bridge-operator-alerts-and-metadata).
+Once the linked billing account is active and free-tier capacity is verified, bring
+that branch up to date with `main`, run the Bridge checks, and follow the
+[Bridge rollout and rollback procedure](deployment.md#phase-1--bridge).
+Verify that the existing WhatsApp session reconnects, the live guard rejects a
+mismatched recipient, and Queue receives the optional metadata before enabling
+private failure alerts through the [Work rollout procedure](deployment.md#operator-alerts).
+
+## Queue optional metadata forwarding deployed 2026-12-29 UTC
+
+Queue version `0ad429b1-2689-409b-96a4-6605781c0ae7` serves 100% of traffic.
+The version retains the Work and legacy service bindings, secret binding, both
+Durable Object namespaces and enabled relay mutation gate. The existing consumer
+still uses batch size five, zero batch wait, three retries and the same DLQ.
+Both queues were empty after promotion. The authenticated relay reported the
+same open Bridge session, a read-only relay operation returned 200, and the
+public mutation path returned 404.
+
+The current Bridge can omit the optional metadata. Queue tests cover forwarding
+and stable chunk identity with and without it. A live enriched handoff remains
+unverified until the Bridge build is activated. To roll back this Queue update,
+restore `70c90aff-97ff-4ca1-b66e-32ba0fab8a75`.
+
+## Google Gemma synthetic diagnostics deployed 2026-12-29 UTC
+
+Work version `44b290a1-6f8b-4c51-b5db-00e998441222` served 100% of traffic in this rollout.
+Binding comparison passed, including `WORK_PI_FAILURE_ALERTS_ENABLED=false`.
+All existing credentials were retained. Google requests and routing are unchanged.
+
+Two hosted synthetic greetings each reserved one Google attempt and captured a
+Workers AI reply using 44 reserved neurons. The first logged `pi_model_timeout`
+with no recorded Google HTTP response. Live tail did not capture the second
+attempt's reason. Neither attempt established a schema rejection or a successful
+Google primary response. Both replays returned their stored capture without more
+inference. Relay, reaction, alert and public search counters stayed flat.
+
+Work type checking and all 124 Work tests passed. Restore Work
+`b1b44b21-c07b-4be7-92c8-962fe64a8830` to remove the diagnostic change.
+
+## Work harness reliability deployed 2026-12-29 UTC
+
+Work version `b1b44b21-c07b-4be7-92c8-962fe64a8830` served 100% of traffic before
+the synthetic diagnostics release.
+The live binding comparison matched the previous version except for the explicit
+`WORK_PI_FAILURE_ALERTS_ENABLED=false` gate. The dedicated preview token was rotated
+without changing the other secret bindings. Workers.dev, preview URLs and invocation
+logs remain disabled. The hourly cron remains active. Migration `0016` and the
+diagnostics column were verified in live D1.
+
+A live authenticated synthetic greeting produced one captured reply. Google metered
+one attempt and Workers AI completed the job using 44 reserved neurons. Replaying
+the same message key returned the same capture without additional inference. Relay,
+reaction, alert and public search counters did not increase. This proves the hosted
+fallback path; a successful Google primary response with the new schema still needs
+live verification.
+
+To roll back Work, restore `ecdf7763-6496-4ffa-8144-d3efa94a1fec` and leave migration
+`0016` installed. The prior version has its prior preview credential. Queue and Bridge
+were outside this deployment.
+
+## Pi failure diagnostics deployed 2026-12-29 UTC
+
+Migration `0016_work_pi_failures.sql` is applied. The diagnostics release served 100% of traffic before the harness
+reliability rollout above. The version metadata matched the prior binding
+configuration, including secret bindings, variables and gates. The post-release
+read found no new live Pi jobs, so live diagnostic capture is still unverified.
+Earlier terminal failures have no diagnostic backfill. For rollback, restore Work
+`f73291bc-5798-4f16-8ce5-446e917f7bbe` and leave the additive migration installed.
+See [Pi failure diagnostics](worker.md#pi-failure-diagnostics).
+
 ## Loading reactions deployed 2026-12-29 UTC
+
+Work version `13412d88-af43-4337-8566-5355779e5ad2` removed the 32-per-UTC-day
+reaction ceiling. Usage accounting and the shared D1
+budget remain active. The Bridge egress timer was active and its ledger showed
+about 107 MiB of application traffic for the month at preflight. Work bindings
+matched the prior version. All 124 Work tests passed, including 34 reaction
+requests in one UTC day. Phone display after this rollout remains unverified.
+Restore Work `44b290a1-6f8b-4c51-b5db-00e998441222` to roll back.
 
 Queue now starts [early handoff](queue.md#early-handoff-for-ai-mentions) for possible
 AI mentions after durable enqueue. The previous two live jobs reached Work after
@@ -48,8 +151,8 @@ primary routing, Workers AI fallback, history, conversation state, keyed Tavily 
 search and operator alerts enabled. Group creation remains gated off.
 
 **Checkout checks (2026-12-29):** `sh scripts/check.sh` passed all strict type checks and
-205 tests (bridge 14, Work 117, Queue 74); `git diff --check` passed and the Work deploy
-bundle builds locally. Migrations `0001`–`0015` are applied; the all-chats and raw
+223 tests (Bridge 23, Work 123, Queue 77); `git diff --check` passed and the Work deploy
+bundle builds locally. Migrations `0001`–`0016` are applied; the all-chats and raw
 model-markup changes add no migration.
 
 ## Live resource state
@@ -58,10 +161,10 @@ model-markup changes add no migration.
 | --- | --- | --- |
 | GCP VM | `whatsapp-baileys-vm`, `us-central1-a` | RUNNING; `chat-assist-bridge.service` active, linked, state `open`; `link.connected: true`; `RELAY_MUTATIONS_ENABLED=true`. Old `whatsapp-baileys.service` disabled/inactive. |
 | Cloudflare Worker | `whatsapp-ai-worker` | Deployed legacy engine; idle rollback only. |
-| Cloudflare Worker | `chat-assist-event-queue` | Active version `70c90aff-97ff-4ca1-b66e-32ba0fab8a75`; `RELAY_MUTATIONS_ENABLED=true`. Private named `WorkRelayEntrypoint`; public `/work` remains `404`. |
-| Cloudflare Worker | `chat-assist-work` | Active version `f73291bc-5798-4f16-8ce5-446e917f7bbe`; no public routes, `workers_dev=false`, `preview_urls=false`. |
+| Cloudflare Worker | `chat-assist-event-queue` | Active version `0ad429b1-2689-409b-96a4-6605781c0ae7`; `RELAY_MUTATIONS_ENABLED=true`. Private named `WorkRelayEntrypoint`; public `/work` remains `404`. |
+| Cloudflare Worker | `chat-assist-work` | Active version `44b290a1-6f8b-4c51-b5db-00e998441222`; no public routes, `workers_dev=false`, `preview_urls=false`. |
 | Queue | `chat-assist-whatsapp-events` | 24 h retention, batch 5, zero batch wait, 3 retries; dead-letter `chat-assist-whatsapp-events-dlq` has no consumer. |
-| D1 | `whatsapp-ai-db` | Migrations `0001`–`0015` applied. Work holds bounded Pi jobs, previews, history, conversation state, public usage, Google usage and alert ledgers. |
+| D1 | `whatsapp-ai-db` | Migrations `0001`–`0016` applied. Work holds bounded Pi jobs, previews, history, conversation state, public usage, Google usage and alert ledgers. |
 | Durable Objects | `QueueReceipts`, `BridgeLink`, `PiWorkJob` | Receipts only; hibernating single-bridge relay; SQLite per-job Pi state. |
 | Cron | `chat-assist-work` | Hourly bounded retention purge and stored-reply recovery; no model calls. |
 
@@ -75,6 +178,7 @@ model-markup changes add no migration.
   `WORK_PI_PUBLIC_SEARCH_ENABLED=true`, `WORK_PI_GOOGLE_GEMMA_ENABLED=true`,
   `REPLY_ENABLED=true`.
 - `GROUP_TOOL_ENABLED=false`, `WORK_OPERATOR_ALERTS_ENABLED=true`,
+  `WORK_PI_FAILURE_ALERTS_ENABLED=false`,
   `WORK_PI_SKILL_SELECTOR=native`, `WORK_PI_SKILL_SELECTOR_APPROVED=false`,
   `WORK_PI_GEMINI_DECISIONS_VERIFIED=false`, `WORK_PI_TAVILY_KEYLESS=false`.
 - Budget defaults: `MAX_AI_NEURONS_PER_DAY=9000`, `MAX_D1_WRITES_PER_DAY=90000`,

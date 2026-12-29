@@ -115,6 +115,7 @@ export async function postToWorkRelay(
     body: string
     sessionId: string
     idempotencyKey: string
+    signal?: AbortSignal
   },
 ): Promise<RelayFetchResult> {
   const [caller, work] = await Promise.all([
@@ -132,6 +133,7 @@ export async function postToWorkRelay(
         'idempotency-key': request.idempotencyKey,
       },
       body: request.body,
+      signal: request.signal,
     })
     return {
       kind: 'response',

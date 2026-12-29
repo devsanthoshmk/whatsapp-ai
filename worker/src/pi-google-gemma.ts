@@ -1,7 +1,8 @@
-import type { AssistantMessage, JsonObject } from '@earendil-works/pi-ai'
+import type { AssistantMessage } from '@earendil-works/pi-ai'
 import { MAX_OUTPUT_TOKENS } from './ai.ts'
 import { readBoundedJson } from './envelope.ts'
-import { hasModelControlMarkup, record, validToolArguments, type PreparedPiModel } from './pi-model.ts'
+import { GoogleGemmaHttpError, GoogleGemmaSkipped, PiToolRejection } from './pi-failure.ts'
+import { hasModelControlMarkup, record, validateToolCall, type PreparedPiModel } from './pi-model.ts'
 import { composeReply } from './reply.ts'
 import type { WorkDb, WorkEnv } from './types.ts'
 
@@ -12,21 +13,6 @@ export const GOOGLE_GEMMA_CALLS_PER_DAY = 30
 export const pacificDay = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
 })
-
-const string = { type: 'STRING' }
-const op = {
-  type: 'OBJECT',
-  properties: {
-    id: string, tool: string,
-    args: { type: 'OBJECT', properties: { date: string, topic: string, query: string } },
-    refs: { type: 'OBJECT', properties: { url: string } },
-  },
-  required: ['id', 'tool'],
-}
-const parameters = {
-  load_skill: { type: 'OBJECT', properties: { name: string }, required: ['name'] },
-  execute: { type: 'OBJECT', properties: { ops: { type: 'ARRAY', items: op } }, required: ['ops'] },
-}
 
 /** One atomic ledger preserves the rolling minute across the Pacific day boundary. */
 export async function reserveGoogleGemma(db: WorkDb, now: number, latest = now): Promise<boolean> {
@@ -66,29 +52,51 @@ function permitsGoogleReference(value: unknown, identifiers: readonly (string | 
   return true
 }
 
+const GOOGLE_HTTP_CODES = new Set([
+  'INVALID_ARGUMENT', 'FAILED_PRECONDITION', 'PERMISSION_DENIED', 'UNAUTHENTICATED',
+  'NOT_FOUND', 'RESOURCE_EXHAUSTED', 'INTERNAL', 'UNAVAILABLE', 'DEADLINE_EXCEEDED',
+])
+const GOOGLE_FINISH_REASONS = new Set([
+  'STOP', 'MAX_TOKENS', 'SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT',
+  'MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL', 'OTHER',
+])
+
+function googleHttpReason(error: Record<string, unknown> | undefined): string {
+  const message = error?.message
+  if (typeof message === 'string' && /(?:parametersJsonSchema|parameters_json_schema|functionDeclarations|function_declarations)/i.test(message)) {
+    return 'function_schema'
+  }
+  if (typeof message === 'string' && /system_?instruction/i.test(message)) return 'system_instruction'
+  const code = error?.status
+  return typeof code === 'string' && GOOGLE_HTTP_CODES.has(code) ? code : 'http_error'
+}
+
 export async function runGoogleGemma(
   env: WorkEnv, prepared: PreparedPiModel, expiresAt: number, scopeIdentifiers: readonly string[],
+  observe?: (status: number, code: string) => void,
 ): Promise<AssistantMessage['content']> {
   const key = env.WORK_PI_GOOGLE_GEMMA_API_KEY
   if (env.WORK_PI_GOOGLE_GEMMA_ENABLED !== 'true' || !key) throw new Error('pi_google_unconfigured')
   // Pi's ordinary tool transcript lacks Gemini's original model parts (including thought signatures).
   // Public synthesis is prepared as independent reference data and can use a fresh request.
-  if (prepared.hasToolTranscript || !scopeIdentifiers.length) throw new Error('pi_google_unavailable')
+  if (prepared.hasToolTranscript) throw new GoogleGemmaSkipped('pi_google_unavailable', 'native_tool_transcript')
+  if (!scopeIdentifiers.length) throw new GoogleGemmaSkipped('pi_google_unavailable', 'missing_scope')
   const started = Date.now()
   if (started >= expiresAt) throw new Error('pi_attempt_closed')
   const deadline = Math.min(expiresAt, started + GOOGLE_GEMMA_TIMEOUT_MS)
-  if (pacificDay.format(started) !== pacificDay.format(deadline)) throw new Error('pi_google_unavailable')
+  if (pacificDay.format(started) !== pacificDay.format(deadline)) {
+    throw new GoogleGemmaSkipped('pi_google_unavailable', 'pacific_day_boundary')
+  }
 
   const identifiers = [...scopeIdentifiers, key, env.TAVILY_API_KEY, env.WORK_PI_GEMINI_API_KEY,
     env.RELAY_CALLER_KEY, env.WORK_PI_PREVIEW_TOKEN, env.WORK_OPERATOR_ALERT_JID]
   if (![prepared.instructions, prepared.request].every(text => permitsGoogleText(text, identifiers)) ||
     !permitsGoogleReference(prepared.reference, identifiers)) {
-    throw new Error('pi_prompt_rejected')
+    throw new GoogleGemmaSkipped('pi_prompt_rejected', 'privacy')
   }
-  const declarations = prepared.tools.map(({ function: { name, description } }) => {
-    if (name !== 'load_skill' && name !== 'execute') throw new Error('pi_tools_mismatch')
-    return { name, description, parameters: parameters[name] }
-  })
+  const declarations = prepared.tools.map(({ function: { name, description, parameters } }) => ({
+    name, description, parametersJsonSchema: parameters,
+  }))
   const body = JSON.stringify({
     systemInstruction: { parts: [{ text: prepared.instructions }] },
     contents: [{ role: 'user', parts: [{ text: prepared.userContent }] }],
@@ -98,11 +106,13 @@ export async function runGoogleGemma(
     },
     ...(declarations.length && { tools: [{ functionDeclarations: declarations }] }),
   })
-  if (new TextEncoder().encode(body).length > maxBodyBytes) throw new Error('pi_prompt_rejected')
+  if (new TextEncoder().encode(body).length > maxBodyBytes) {
+    throw new GoogleGemmaSkipped('pi_prompt_rejected', 'request_size')
+  }
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('pi_google_unavailable')), Math.max(0, deadline - Date.now()))
+      timer = setTimeout(() => reject(new Error('pi_model_timeout')), Math.max(0, deadline - Date.now()))
     })
     if (!await Promise.race([reserveGoogleGemma(env.DB, started, deadline), timeout])) {
       throw new Error('pi_google_budget')
@@ -111,7 +121,7 @@ export async function runGoogleGemma(
     clearTimeout(timer)
   }
   const remaining = deadline - Date.now()
-  if (remaining <= 0) throw new Error('pi_google_unavailable')
+  if (remaining <= 0) throw new Error('pi_model_timeout')
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
@@ -120,28 +130,32 @@ export async function runGoogleGemma(
     body,
   })
   if (!response.ok) {
-    void response.body?.cancel().catch(() => {})
-    throw new Error(response.status === 429 ? 'pi_google_budget' : 'pi_google_unavailable')
+    const parsed = await readBoundedJson(response.body, 2048).catch(() => null)
+    const error = parsed?.ok ? record(record(parsed.value)?.error) : undefined
+    observe?.(response.status, googleHttpReason(error))
+    throw new GoogleGemmaHttpError(response.status, error?.message)
   }
   const parsed = await readBoundedJson(response.body, 16_384)
   const candidates = parsed.ok ? record(parsed.value)?.candidates : undefined
   const candidate = Array.isArray(candidates) && candidates.length === 1 ? record(candidates[0]) : undefined
+  const finish = candidate?.finishReason
+  observe?.(response.status, typeof finish === 'string' && GOOGLE_FINISH_REASONS.has(finish)
+    ? finish : 'unrecognized_output')
   const parts = record(candidate?.content)?.parts
+  if (candidate?.finishReason === 'MALFORMED_FUNCTION_CALL') throw new PiToolRejection('provider_malformed_call')
   if (candidate?.finishReason !== 'STOP' || !Array.isArray(parts) || !parts.length) {
     throw new Error('pi_invalid_model_output')
   }
   const output = parts.map(record)
   if (output.some(part => !part)) throw new Error('pi_invalid_model_output')
-  if (output.some(part => part?.functionResponse !== undefined)) throw new Error('pi_tool_call_rejected')
+  if (output.some(part => part?.functionResponse !== undefined)) throw new PiToolRejection('unexpected_function_response')
   const calls = output.filter(part => part?.functionCall !== undefined)
   if (calls.length) {
+    if (calls.length !== 1) throw new PiToolRejection('multiple_calls')
     const call = record(calls[0]?.functionCall)
-    const name = declarations.find(declaration => declaration.name === call?.name)?.name
-    const args = record(call?.args)
-    if (calls.length !== 1 || !name || !args || !validToolArguments(name, args)) {
-      throw new Error('pi_tool_call_rejected')
-    }
-    return [{ type: 'toolCall', id: 'google-' + crypto.randomUUID(), name, arguments: args as JsonObject }]
+    if (!call) throw new PiToolRejection('invalid_call_shape')
+    const args = validateToolCall(prepared, call.name, call.args)
+    return [{ type: 'toolCall', id: 'google-' + crypto.randomUUID(), name: call.name as string, arguments: args }]
   }
   const answer = output.filter(part => part?.thought !== true && typeof part?.text === 'string')
     .map(part => part!.text).join('')

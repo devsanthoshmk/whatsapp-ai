@@ -52,6 +52,7 @@ export interface WorkEnv {
   AI: AiBinding
   RELAY?: ServiceFetcher
   WORK_OPERATOR_ALERTS_ENABLED?: string
+  WORK_PI_FAILURE_ALERTS_ENABLED?: string
   WORK_OPERATOR_ALERT_JID?: string
   REPLY_ENABLED?: string
   GROUP_TOOL_ENABLED?: string

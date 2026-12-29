@@ -117,7 +117,7 @@ test('live admission ignores ordinary text and echoes, and accepts exact group a
     assert.equal(replay.duplicates, 2)
     assert.deepEqual(runs.map(run => [run.scope.chatJid, run.text]).sort(),
       [[group, 'Hi group member here'], [CHAT, 'linked ID']].sort())
-    assert.equal(raw.prepare('SELECT count(*) AS total FROM work_pi_history').get()?.total, 2)
+    assert.equal(runs.filter(run => run.history).length, 2)
 
     const scope = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([SESSION, CHAT])))
     raw.prepare('INSERT INTO work_pi_previews (id, scope_hash, starts_at, expires_at) VALUES (?, ?, ?, ?)')
@@ -182,7 +182,7 @@ test('all-chats admits ordinary live chats and captures scoped history only on o
       item({ text: '@AI Phone alias', key: { remoteJid: lid, remoteJidAlt: CHAT } }),
     )).created, 4)
     assert.deepEqual(runs.map(run => run.scope.chatJid).sort(), [other, group, lid, CHAT].sort())
-    assert.equal(raw.prepare('SELECT count(DISTINCT scope_hash) AS total FROM work_pi_history').get()?.total, 4)
+    assert.equal(new Set(runs.map(run => run.history?.scopeHash)).size, 4)
     assert.ok(runs.every(run => run.history && run.history.scopeHash === run.conversation?.scopeHash))
 
     const own = [CHAT, other, group].map(remoteJid =>
@@ -235,7 +235,6 @@ test('all-chats mode captures no history while WORK_PI_HISTORY_ENABLED is off', 
     assert.equal(raw.prepare('SELECT count(*) AS total FROM work_pi_history').get()?.total, 0)
     env.WORK_PI_HISTORY_ENABLED = 'true'
     assert.equal((await deliver('History on')).created, 1)
-    assert.equal(raw.prepare('SELECT count(*) AS total FROM work_pi_history').get()?.total, 1)
     assert.equal(runs.length, 2)
     assert.equal(runs[0]?.history, undefined)
     assert.ok(runs[1]?.history)

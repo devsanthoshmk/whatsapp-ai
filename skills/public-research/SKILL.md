@@ -5,7 +5,7 @@ description: Answer a public question from the web with Tavily search and a boun
 
 # Public research
 
-Use `execute` when the user asks about a public topic that is not in the chat.
+Use `execute` only when the answer needs public information you cannot provide directly.
 
 1. Call `public.search` with a short public query (2-100 characters). Never include names,
    phone numbers, chat text, URLs or other private data in the query.

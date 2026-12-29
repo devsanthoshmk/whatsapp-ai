@@ -109,32 +109,64 @@ export async function reportOperatorBudgets(env: WorkEnv, now: number, rejection
     }
     if (!candidates.length) return
 
-    const sender = createRelaySender(env.RELAY, env.RELAY_CALLER_KEY)
-    const session = await env.DB.prepare('SELECT session_id, observed_at FROM work_operator_session WHERE id = 1')
-      .first<{ session_id: string; observed_at: number }>()
-    if (!sender || !session || session.observed_at <= now - DAY) {
-      logger.warn('work_operator_alert', { code: !sender ? 'relay_unconfigured' : 'session_missing_or_stale' })
-      return
-    }
     const dailyReset = new Date(Date.parse(day) + DAY).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
-    for (const { key, severity, detail, reset, previousDay } of candidates) {
-      const claimed = await env.DB.prepare(`
-        INSERT INTO work_operator_alerts (day_utc, alert_key)
-        SELECT ?, ? WHERE (SELECT count(*) FROM work_operator_alerts WHERE day_utc = ?) < ?
-          AND NOT EXISTS (SELECT 1 FROM work_operator_alerts WHERE day_utc = ? AND alert_key = ?)
-        ON CONFLICT DO NOTHING
-      `).bind(day, key, day, ALERTS_PER_DAY, previousDay ? utcDay(now - DAY) : day, key).run()
-      if (!claimed.meta.changes) continue
-      const result = await sender.send({
-        jid,
-        sessionId: session.session_id,
-        idempotencyKey: 'wa-operator-' + day + '-' + key.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-        text: `${HEADER}\n${severity} ${detail}\n_Reset:_ ${reset ?? dailyReset}\n_Action:_ Check quota and recent usage.`,
-      })
-      if (result.kind !== 'sent') logger.warn('work_operator_alert', { code: result.code })
-      // One relay operation per report. Leave other crossed budgets for the next report.
-      break
-    }
+    await sendOperatorAlert(env, jid, now, candidates.map(({ key, severity, detail, reset, previousDay }) => ({
+      key, previousDay,
+      text: `${severity} ${detail}\n_Reset:_ ${reset ?? dailyReset}\n_Action:_ Check quota and recent usage.`,
+    })))
+  } catch {
+    logger.warn('work_operator_alert', { code: 'report_failed' })
+  }
+}
+
+interface AlertCandidate {
+  key: string
+  text: string
+  previousDay?: boolean
+}
+
+async function sendOperatorAlert(
+  env: WorkEnv, jid: string, now: number, candidates: AlertCandidate[], expectedSession?: string,
+): Promise<void> {
+  const sender = createRelaySender(env.RELAY, env.RELAY_CALLER_KEY)
+  const session = await env.DB.prepare('SELECT session_id, observed_at FROM work_operator_session WHERE id = 1')
+    .first<{ session_id: string; observed_at: number }>()
+  if (!sender || !session || session.observed_at <= now - DAY) {
+    logger.warn('work_operator_alert', { code: !sender ? 'relay_unconfigured' : 'session_missing_or_stale' })
+    return
+  }
+  if (expectedSession !== undefined && session.session_id !== expectedSession) return
+  const day = utcDay(now)
+  for (const { key, text, previousDay } of candidates) {
+    const claimed = await env.DB.prepare(`
+      INSERT INTO work_operator_alerts (day_utc, alert_key)
+      SELECT ?, ? WHERE (SELECT count(*) FROM work_operator_alerts WHERE day_utc = ?) < ?
+        AND NOT EXISTS (SELECT 1 FROM work_operator_alerts WHERE day_utc = ? AND alert_key = ?)
+      ON CONFLICT DO NOTHING
+    `).bind(day, key, day, ALERTS_PER_DAY, previousDay ? utcDay(now - DAY) : day, key).run()
+    if (!claimed.meta.changes) continue
+    const result = await sender.send({
+      jid,
+      sessionId: session.session_id,
+      idempotencyKey: 'wa-operator-' + day + '-' + key.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+      text: HEADER + '\n' + text,
+    })
+    if (result.kind !== 'sent') logger.warn('work_operator_alert', { code: result.code })
+    // One relay operation per report. Keep the claim even if the send was ambiguous.
+    break
+  }
+}
+
+export async function reportOperatorPiFailure(
+  env: WorkEnv, now: number, sessionId: string, jobId: string, format: () => string,
+): Promise<void> {
+  if (env.WORK_PI_FAILURE_ALERTS_ENABLED !== 'true') return
+  const jid = operatorJid(env)
+  if (!jid || !/^[a-f0-9]{64}$/.test(jobId)) return
+  try {
+    await sendOperatorAlert(env, jid, now, [{
+      key: 'pi-failure-' + jobId, text: format(), previousDay: true,
+    }], sessionId)
   } catch {
     logger.warn('work_operator_alert', { code: 'report_failed' })
   }

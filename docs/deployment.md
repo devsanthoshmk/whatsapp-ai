@@ -334,6 +334,11 @@ session and remaining monthly egress are verified. Alert delivery requires the e
 Queue and bridge mutation gates. Work reply and group gates may stay closed. Follow the
 existing private mutation procedure for a controlled verification. Verify the recipient
 and check the content-free log status for missing sessions or a closed gate.
+Keep `WORK_PI_FAILURE_ALERTS_ENABLED=false` when deploying Work before the Bridge
+self-chat guard is verified. After verifying that guard and the operator alert
+prerequisites above, set `WORK_PI_FAILURE_ALERTS_ENABLED=true` on Work and follow
+the controlled verification procedure. Set it back to `false` to disable Pi failure
+alerts independently of budget alerts.
 
 ### Hosted Pi preview
 
@@ -455,28 +460,26 @@ by everything on the account, so one phase can exhaust a ceiling for the others.
 | R2                 | 10 GB-month; 1M Class A/month; 10M Class B/month                                               | Overage bills automatically. Enabling R2 needs approval                             |
 | GCP                | 1 e2-micro, 744 h/month; 30 GB standard disk; 1 GB egress/month from North America             | External IPv4, balanced disk, NAT, load balancer, snapshots and log sinks are paid  |
 
-Re-read the official limits below before any change that adds traffic, storage, retries,
-logs, media or model calls, changes infrastructure, or enables a service.
+### Capacity planning and rollout
 
-### Budget and escalation rule
-
-1. **Estimate first.** Every change that adds load includes an estimate: Workers requests/day,
-   Queue operations/day, D1 rows/day, DO requests and GB-s/day, AI neurons/day, egress and
-   storage.
-2. **Review at 70%.** When projected or observed account usage reaches 70%, re-read the
-   official limits and review capacity with the operator before increasing traffic or
-   enabling features. Protect resources with paid overage using the existing working and
-   hard limits. For confirmed hard-stop free services, 70% is a review threshold for rollout.
-   Work reports quota pressure, exhaustion and rejections through its
+1. **Measure shared headroom.** Verify the current provider limits, the account's billing
+   behavior at those limits, and observed usage for the resources the change affects.
+   Estimate the added load at normal and peak traffic, including retries and echoes, and
+   compare the combined usage with the account's daily and monthly ceilings.
+2. **Protect the resource that can incur charges.** Use the provider's free-plan hard stop
+   where it covers the resource. Where overage can incur charges, use the existing shared
+   meter or cutoff in the provider's billing units and verify its coverage. Size any required
+   new protection from the measured gap in that shared safeguard.
+3. **Preserve the requested behavior.** When headroom is tight, reduce duplicate or wasted
+   work and verify the savings. Review capacity at 70% of the shared ceiling. If the feature
+   still needs a visible trade-off, bring the operator the measured constraint, its impact,
+   and the available options for a decision before rolling out that trade-off.
+4. **Verify under bounded load.** Use a small canary within proven headroom to compare
+   observed usage with the estimate. Roll out when the shared safeguards cover the projected
+   load. If that coverage is uncertain, keep rollout at the verified scope and identify
+   the missing measurement or protection. Paid capacity and overage require explicit
+   approval. Work reports quota pressure through its
    [operator self-chat alert path](worker.md#operator-alerts).
-3. **Escalate.** Raise it with the parent session or supervising subagent, and with the user
-   when the trade-off changes scope, cost or reliability. Do not silently degrade behavior.
-4. **Fail closed.** Optimize usage or use a verified free alternative before imposing an
-   application cap. Prefer `429`/`503` or paused intake over overage. Never upgrade a plan,
-   enable a paid model, add an external IPv4, NAT, load balancer, snapshot or log sink, or
-   accept R2 overage without explicit approval.
-5. **No proof, no change.** Alerts and billing kill-switches are backstops, not guarantees.
-   If the change cannot be shown to stay inside the ceiling, stop.
 
 Verified 2026-12-13 against the official pages:
 

@@ -211,7 +211,17 @@ account's observability usage before traffic approaches that stop line, and lowe
 - Phase 2 creates the normalized envelope in `handoff.ts`:
   - `version`, original `envelopeId`, event, `receivedAt`, `sessionId`, `itemCount` and items.
   - Items carry the full WhatsApp key, `kind: "text" | "unsupported"`, text capped at 2,000
-    characters and the message timestamp.
+    characters and the message timestamp. For possible AI triggers (`/@(?:ai|assist)/i`) on
+    `messages.upsert`, Queue also forwards optional `senderContactName` and `chatTitle` from
+    the message object (never `pushName`). Each value strips control characters, collapses
+    whitespace, trims and caps at 120 UTF-16 code units (surrogate-pair safe).
+    `senderContactName` is omitted when `fromMe` is `true`. Invalid, empty or non-string
+    metadata values are omitted safely without rejecting the message; chunks are packed
+    without metadata first and metadata is attached per chunk only if it stays within the
+    60 KiB cap, so metadata never shifts chunk boundaries, envelope IDs, or effect keys, and
+    never causes `too_large` or `too_many_items`. Metadata is never logged or used in model
+    inputs. This adds zero Queue, DO, D1 or network operations. Roll out Work before Queue
+    (because older Work rejects unknown item keys), then Bridge.
   - An upsert is split into chunks of at most **5 items and 60 KiB** of encoded JSON. Chunk 0
     keeps the original ID; later chunks use a deterministic UUID-shaped SHA-256 of
     `<id>:chunk:<index>`, so a retry produces the same IDs and Phase 3's envelope marker
