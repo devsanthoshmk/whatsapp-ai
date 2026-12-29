@@ -1,4 +1,4 @@
-import { proto } from '@whiskeysockets/baileys'
+import { normalizeMessageContent, proto } from '@whiskeysockets/baileys'
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { Readable } from 'node:stream'
@@ -73,6 +73,19 @@ const productFields = {
 }
 const expiry = z.union([z.literal(0), z.literal(86400), z.literal(604800), z.literal(7776000)])
 
+const operatorAlertHeader = '*Chat Assist operator alert*'
+const ownPhoneId = /^([1-9]\d{5,14})(?::\d{1,5})?@s\.whatsapp\.net$(?!\s)/
+
+export class OperatorAlertRecipientError extends Error {}
+
+function checkOperatorAlert(socket: WASocket, destination: string, body: string | null | undefined): boolean {
+  if (!body?.startsWith(operatorAlertHeader)) return false
+  // Use the identity of the socket that will send, never a request or contact alias.
+  const number = socket.user?.id?.match(ownPhoneId)?.[1]
+  if (!number || destination !== number + '@s.whatsapp.net') throw new OperatorAlertRecipientError()
+  return true
+}
+
 type MessageCache = Pick<Store, 'getMessage' | 'remember'>
 
 type Runner<F extends z.ZodRawShape> = (
@@ -118,7 +131,11 @@ function send<F extends z.ZodRawShape>(
       mediaUploadTimeoutMs: 15000,
       ...(data.jid === 'status@broadcast' ? { statusJidList: data.audience } : {}),
     }
-    const message = await socket.sendMessage(data.jid, content(data), options)
+    const messageContent = content(data)
+    if ('text' in messageContent && checkOperatorAlert(socket, data.jid, messageContent.text)) {
+      messageContent.linkPreview = null
+    }
+    const message = await socket.sendMessage(data.jid, messageContent, options)
     if (!message?.key) throw new Error('Missing WhatsApp message key')
     return message
   })
@@ -296,8 +313,12 @@ export const operations = {
   'messages.media-download': read({ key }, (socket, { key }, store) => downloadMedia(socket, store, key)),
   'messages.played': change({ keys: z.array(key).min(1).max(32) }, (socket, { keys }) =>
     socket.sendReceipts(keys, 'played')),
-  'messages.edit': custom({ key: sentKey, text }, (socket, input) =>
-    socket.sendMessage(input.key.remoteJid, { text: input.text, edit: input.key })),
+  'messages.edit': custom({ key: sentKey, text }, (socket, input) => {
+    const isAlert = checkOperatorAlert(socket, input.key.remoteJid, input.text)
+    return socket.sendMessage(input.key.remoteJid, {
+      text: input.text, edit: input.key, ...(isAlert && { linkPreview: null }),
+    })
+  }),
   'messages.delete': custom({ key, groupStatus: flag.optional() }, (socket, { key, groupStatus }) =>
     socket.sendMessage(key.remoteJid, { delete: key }, { groupStatus })),
   'messages.react': custom({ key, text: z.string().max(32), groupStatus: flag.optional() },
@@ -307,8 +328,12 @@ export const operations = {
     (socket, { key, pin, duration }) =>
     socket.sendMessage(key.remoteJid, { pin: key, type: pin ? proto.PinInChat.Type.PIN_FOR_ALL : proto.PinInChat.Type.UNPIN_FOR_ALL, time: duration })),
   'messages.read': change({ keys: z.array(key).min(1).max(32) }, (socket, { keys }) => socket.readMessages(keys)),
-  'messages.forward': custom({ jid: chat, key }, async (socket, input, store) =>
-    socket.sendMessage(input.jid, { forward: await storedMessage(store, input.key) })),
+  'messages.forward': custom({ jid: chat, key }, async (socket, input, store) => {
+    const message = await storedMessage(store, input.key)
+    const content = normalizeMessageContent(message.message)
+    checkOperatorAlert(socket, input.jid, content?.conversation ?? content?.extendedTextMessage?.text)
+    return socket.sendMessage(input.jid, { forward: message })
+  }),
   'messages.media-refresh': custom({ key }, async (socket, { key }, store) => {
     const refreshed = await socket.updateMediaMessage(await storedMessage(store, key))
     store.remember(refreshed)

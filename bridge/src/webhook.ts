@@ -36,22 +36,35 @@ export function createWebhook(url: URL, secret: string, fetcher = fetch) {
   }
 
   return {
-    publish(event: string, data: unknown, sessionId?: string) {
+    publish(event: string, data: unknown, sessionId?: string, fallbackData?: unknown) {
       if (controller.signal.aborted || active.size >= 8) {
         dropped++
         return
       }
       const id = randomUUID()
+      const receivedAt = Date.now()
       let body: string
       try {
-        body = encode({ version: 1, id, event, receivedAt: Date.now(), sessionId, data })
+        body = encode({ version: 1, id, event, receivedAt, sessionId, data })
       } catch {
         dropped++
         return
       }
       if (Buffer.byteLength(body) > 120 * 1024) {
-        dropped++
-        return
+        if (fallbackData === undefined) {
+          dropped++
+          return
+        }
+        try {
+          body = encode({ version: 1, id, event, receivedAt, sessionId, data: fallbackData })
+        } catch {
+          dropped++
+          return
+        }
+        if (Buffer.byteLength(body) > 120 * 1024) {
+          dropped++
+          return
+        }
       }
       const delivery = send(id, body).finally(() => { active.delete(delivery) })
       active.add(delivery)

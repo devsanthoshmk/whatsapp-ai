@@ -5,7 +5,7 @@ import { bodyLimit } from 'hono/body-limit'
 import { z } from 'zod'
 import {
   ImageProcessorUnavailableError, InvalidImageError, InviteNotCachedError,
-  isOperationName, MediaTooLargeError, MessageNotCachedError, operations,
+  isOperationName, MediaTooLargeError, MessageNotCachedError, OperatorAlertRecipientError, operations,
 } from './operations.js'
 import { eventNames, isEventName } from './events.js'
 import type { EventName } from './events.js'
@@ -217,6 +217,10 @@ export function createApi({ token, store, socket, status, subscriptions, pairing
       return reply(body)
     } catch (error) {
       if (store.sessionId() !== session) return c.json({ error: 'session_changed' }, 409)
+      if (error instanceof OperatorAlertRecipientError) {
+        store.release(id)
+        return c.json({ error: 'operation_not_allowed' }, 403)
+      }
       if (error instanceof MessageNotCachedError || error instanceof InviteNotCachedError) {
         if (operation.mutation) store.release(id)
         return c.json({ error: error instanceof InviteNotCachedError ? 'invite_not_cached' : 'message_not_cached' }, 404)

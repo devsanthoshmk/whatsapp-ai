@@ -108,7 +108,7 @@ large account. Use `groups.metadata` for one group instead.
 | --- | --- |
 | 400 | `invalid_json`, `invalid_input`, `idempotency_key_required`, `invalid_image` |
 | 401 | `unauthorized` |
-| 403 | `event_disabled` |
+| 403 | `event_disabled`, `operation_not_allowed` |
 | 404 | `unknown_event`, `unknown_operation`, `message_not_cached`, `invite_not_cached`, `pairing_not_found` |
 | 409 | `webhook_unconfigured`, `history_subscription_required`, `idempotency_conflict`, `outcome_unknown`, `session_changed`, `pairing_unavailable` |
 | 413 | `body_too_large` (above 352 KiB) or `media_too_large` |
@@ -121,6 +121,18 @@ large account. Use `groups.metadata` for one group instead.
 Errors are `{"error":"<code>"}`. Upstream errors stay private. A completed mutation above the
 16 KiB receipt cap returns `{"result":null,"resultOmitted":true}`. Read responses cap at
 256 KiB.
+
+### Operator alert recipient guard
+
+The alert header `*Chat Assist operator alert*` is reserved for
+[Work operator alerts](worker.md#operator-alerts). At send time the bridge checks
+the active socket’s own phone identity, removing its device suffix for comparison.
+Text sends, edits and cached text forwards with this header may target only the
+exact canonical self-chat phone JID. A destination alias, a group, a mismatched
+number or an unavailable phone identity yields `403 operation_not_allowed`.
+The response includes no account or alert details. New alert text sends and edits
+disable link previews. The check uses the current socket identity without extra
+network calls or storage.
 
 ## Signed webhook delivery
 
@@ -146,6 +158,33 @@ The event catalog is exhaustive against the pinned Baileys map (34 names), inclu
 `messages.upsert`, updates, deletes, reactions, receipts, history, chats, contacts, groups,
 calls, labels, newsletters and connection events. The delivery shapes and operation mappings
 are in [`reference/bridge-operations.md`](reference/bridge-operations.md).
+
+For `messages.upsert` batches with `type: "notify"`, the bridge attaches optional
+`senderContactName` and `chatTitle` directly onto a shallow copy of each message whose
+first 2,000 text characters match a possible AI trigger (`/@(?:ai|assist)/i`) in an ordinary
+DM or group (`@s.whatsapp.net`, `@lid`, `@g.us`). Values come strictly from bounded,
+session-local, in-memory LRU caches populated by existing Baileys events (no extra network
+calls, no SQLite persistence, cleared on session change/relink and restart):
+
+- Contact cache (512 entries) and LID↔PN maps (512 entries each): populated only from
+  `contacts.upsert`/`contacts.update` `name` (never `notify`/pushName, `verifiedName`, or
+  `username` fallback) plus LID mappings from `contacts.*`, `lid-mapping.update`, and
+  `messaging-history.set.lidPnMappings`. `messaging-history.set.contacts` is ignored because
+  Baileys merges `displayName` and `username` into `name`.
+- Group subject cache (128 entries): populated from `groups.upsert`/`groups.update`
+  `subject`, group `chats.upsert`/`chats.update`/`messaging-history.set.chats` `name`, and
+  already-fetched `groupMetadata` responses during `sendMessage`.
+- For DMs, `chatTitle` is the saved peer contact name and `senderContactName` matches it only
+  when `fromMe` is not `true`. For groups, `chatTitle` is the cached group subject and
+  `senderContactName` is the saved participant name only when `fromMe` is not `true`.
+- Values strip control characters, collapse whitespace, trim, and cap at 120 UTF-16 code
+  units (surrogate-pair safe). Empty or unavailable fields are omitted. If attaching
+  metadata would push a batch over the 120 KiB webhook cap, `webhook.publish` falls back to
+  the un-enriched batch instead of dropping it. Old consumers ignore these extra message
+  fields; no new webhook subscriptions are required.
+- Cost impact: zero extra network calls, Queue operations, disk writes or logs; RAM is
+  bounded under roughly 256 KiB and worst-case JSON overhead stays under ~1.4 KiB per trigger
+  message within the existing 120 KiB body cap.
 
 ## Outbound link (Worker → bridge)
 
@@ -214,6 +253,10 @@ approval.
 
 - No local delivery queue; events can be lost before Cloudflare accepts them.
 - Recent message cache is 256 entries, not a chat archive.
+- Saved contact names and group subjects are volatile, bounded session-local caches
+  (512 contacts, 128 groups, 512 LID↔PN pairs each); names are omitted until Baileys emits
+  them in the current process session, and `messaging-history.set.contacts` is skipped to
+  avoid mislabeling `displayName`/`username`.
 - Media download through the bridge is bounded to about 192 KiB and 15 seconds.
 - One socket; starting a pairing attempt replaces the previous connection.
 - The relay exposes only `messages.text`, `messages.react` and `groups.create` as gated mutations. Every other

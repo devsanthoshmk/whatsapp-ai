@@ -11,6 +11,7 @@ import type { PairingInput, PairingStatus } from './api.js'
 import { createApi } from './api.js'
 import { bindEvents, isEventName } from './events.js'
 import { createLink } from './link.js'
+import { createMetadataCache } from './metadata.js'
 import { openStore } from './store.js'
 import { createWebhook } from './webhook.js'
 
@@ -148,6 +149,7 @@ function endPairing(result: 'expired' | 'cancelled' | 'failed') {
 
 function makeSocket(input?: PairingInput) {
   const groups = boundedCache<GroupMetadata>(32, 300000)
+  const metadata = createMetadataCache()
   let requestedCode = false
   const auth = store.auth.creds
   const keys = store.auth.keys
@@ -191,7 +193,15 @@ function makeSocket(input?: PairingInput) {
   })
   const sendMessage = current.sendMessage
   current.sendMessage = async (jid, content, options) => {
-    if (jid.endsWith('@g.us') && !groups.get(jid)) groups.set(jid, await current.groupMetadata(jid))
+    if (jid.endsWith('@g.us') && !groups.get(jid)) {
+      const expectedSession = store.sessionId()
+      const group = await current.groupMetadata(jid)
+      if (current === socket && store.sessionId() === expectedSession) {
+        groups.set(jid, group)
+        metadata.syncSession(expectedSession)
+        metadata.setGroupSubject(jid, group.subject)
+      }
+    }
     const generationOptions = { ...options, getUrlInfo: async () => undefined }
     return sendMessage(jid, content, generationOptions)
   }
@@ -256,8 +266,9 @@ function makeSocket(input?: PairingInput) {
   }
   current.ev.on('group-participants.update', event => groups.del(event.id))
   if (!pair) bindEvents(current, store, events,
-    (event, data) => webhook?.publish(event, data, store.sessionId()),
-    fail, process.env.BRIDGE_LIVE_MESSAGES_ONLY === 'true', () => current === socket)
+    (event, data, fallbackData) => webhook?.publish(event, data, store.sessionId(), fallbackData),
+    fail, process.env.BRIDGE_LIVE_MESSAGES_ONLY === 'true', () => current === socket,
+    metadata, () => store.sessionId())
   return current
 }
 

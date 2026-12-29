@@ -1,4 +1,5 @@
 import type { BaileysEventMap, WASocket } from '@whiskeysockets/baileys'
+import type { MetadataCache } from './metadata.js'
 import type { Store } from './store.js'
 
 // Keep the subscription catalog exhaustive against the pinned Baileys event map.
@@ -24,11 +25,21 @@ export const isEventName = (name: string): name is EventName =>
 type Exhaustive<T extends never> = T
 export type EventCatalogCheck = Exhaustive<MissingEvents>
 
-export function bindEvents(socket: WASocket, store: Store, subscribed: ReadonlySet<string>,
-  publish: (event: string, data: unknown) => void, fail: (reason: string) => void, liveOnly = false, isCurrent = () => true) {
+export function bindEvents(
+  socket: WASocket,
+  store: Store,
+  subscribed: ReadonlySet<string>,
+  publish: (event: string, data: unknown, fallbackData?: unknown) => void,
+  fail: (reason: string) => void,
+  liveOnly = false,
+  isCurrent = () => true,
+  metadata?: MetadataCache,
+  sessionId?: () => string | undefined,
+) {
   socket.ev.process(events => {
     if (!isCurrent()) return
     try {
+      metadata?.applyEvents(events, sessionId?.())
       const upsert = events['messages.upsert']
       if (upsert && (!liveOnly || upsert.type === 'notify')) {
         for (const message of upsert.messages) store.remember(message)
@@ -55,6 +66,10 @@ export function bindEvents(socket: WASocket, store: Store, subscribed: ReadonlyS
               statusCode: error && 'output' in error ? error.output.statusCode : undefined,
             },
           })
+        } else if (event === 'messages.upsert' && upsert?.type === 'notify' && metadata) {
+          const messages = upsert.messages.map(message => metadata.enrichMessage(message))
+          const changed = messages.some((message, index) => message !== upsert.messages[index])
+          publish(event, changed ? { ...upsert, messages } : upsert, changed ? upsert : undefined)
         } else {
           publish(event, data)
         }
