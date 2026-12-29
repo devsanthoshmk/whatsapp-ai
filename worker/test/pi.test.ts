@@ -175,7 +175,7 @@ export default {
       if (prompt !== 'Name the largest planet.') return new Response(null, { status: 503 })
       return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'Jupiter.' }] } }] })
     }
-    if (url.pathname === '/work/v1/operations/messages.text') {
+    if (url.pathname === '/work/v1/operations/messages.text' || url.pathname === '/work/v1/operations/messages.react') {
       return Response.json({ result: null })
     }
     if (url.href === 'https://api.tavily.com/search') {
@@ -233,7 +233,7 @@ test('private Pi admission captures synthetic and scoped live effects and replay
         outboundService: 'mock',
         serviceBindings: { AI: { name: 'mock', entrypoint: 'Ai' }, RELAY: 'mock' },
         bindings: {
-          WORK_PI_ENABLED: String(enabled), WORK_PI_ALL_CHATS_ENABLED: String(allChats),
+          WORK_LOADING_REACTIONS_ENABLED: 'true', WORK_PI_ENABLED: String(enabled), WORK_PI_ALL_CHATS_ENABLED: String(allChats),
           WORK_PI_PREVIEW_TOKEN: TOKEN, REPLY_ENABLED: 'true',
           WORK_PI_HISTORY_ENABLED: 'true', WORK_PI_HISTORY_JID_ALLOWLIST: CHAT + ',' + CHAT2,
           WORK_PI_CONVERSATION_ENABLED: 'true',
@@ -274,6 +274,7 @@ test('private Pi admission captures synthetic and scoped live effects and replay
       '0005_work_jobs', '0006_work_retention_index', '0007_group_tool_usage',
       '0008_work_pi', '0009_work_pi_history', '0010_work_pi_context', '0011_work_pi_canary',
       '0012_work_pi_resources', '0013_work_pi_google_gemma', '0014_work_pi_admission_alerts',
+      '0015_work_pi_reactions',
     ]) {
       const sql = await readFile(new URL('../migrations/' + migration + '.sql', import.meta.url), 'utf8')
       const statements = unstable_splitSqlQuery(sql)
@@ -602,12 +603,15 @@ test('private Pi admission captures synthetic and scoped live effects and replay
     assert.equal(await job.results(), null)
     assert.equal((await job.run(input)).state, 'failed')
     assert.ok(preview2Id)
+    assert.equal(await db.prepare('SELECT pi_reactions FROM work_daily_usage').first('pi_reactions'), 0)
     const response = await post(restarted, '/v1/handoff', envelope([
       item({ text: '@AI Hello there', key: { remoteJid: '199999999999@lid' } }),
     ], { receivedAt: Date.now() }))
     assert.equal(response.status, 200)
     assert.deepEqual((await response.json() as { states: string[] }).states, ['replied'])
     assert.equal(await db.prepare('SELECT pi_relay_bytes FROM work_daily_usage').first('pi_relay_bytes'), 160 * 1024)
+
+    assert.ok(Number(await db.prepare('SELECT pi_reactions FROM work_daily_usage').first('pi_reactions')) >= 2)
 
     // All-chats live dispatch accepts ordinary DMs and groups with an empty exact allowlist.
     await db.prepare('UPDATE work_daily_usage SET pi_relay_bytes = 0').run()

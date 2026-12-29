@@ -11,6 +11,9 @@ export const PI_DO_ROWS_PER_JOB = 512
 export const PI_D1_WRITES_PER_JOB = 32
 
 const budgets = {
+  // Reserve the first moon and the outcome together so intermediate frames can be skipped.
+  reactionStart: { column: 'pi_reactions', units: 2, limit: 32, writes: 4 },
+  reactionStep: { column: 'pi_reactions', units: 1, limit: 32, writes: 4 },
   preview: { column: 'pi_preview_requests', units: 1, limit: PI_PREVIEW_REQUESTS_PER_DAY, writes: 8 },
   // 16 KiB mutation response + up to 120 KiB webhook echo + protocol allowance.
   relay: { column: 'pi_relay_bytes', units: 160 * 1024, limit: PI_RELAY_BYTES_PER_DAY, writes: 4 },

@@ -226,3 +226,44 @@ test('logged fields never carry identifiers or payload content', async () => {
     assert.equal(serialized.includes(privateValue), false, privateValue)
   }
 })
+
+test('signed triggers reach Work after durable enqueue without waiting for consumer delivery', async () => {
+  const { earlyHandoff } = await import('./early-handoff.ts')
+  const { consumeMessages } = await import('./consumer.ts')
+  const value = envelope('messages.upsert', { type: 'notify', messages: [{
+    key: { remoteJid: '123456789@s.whatsapp.net', fromMe: false, id: 'trigger' },
+    message: { conversation: '@Assist hello' },
+  }] })
+  const { sent, queue } = captureQueue()
+  const receipts: string[] = []
+  const jobs: string[] = []
+  const writer = { async record(input: { digest: string }) {
+    assert.equal(sent.length, 1)
+    receipts.push(input.digest)
+    return receipts.length === 1 ? 'recorded' as const : 'duplicate' as const
+  } }
+  const work = { async handoff(input: { envelopeId: string }) {
+    jobs.push(input.envelopeId)
+    return { ok: true, status: 200, jobs: 1 }
+  } }
+  const { logger } = capturingLogger()
+  let pending: Promise<void> | undefined
+  const request = () => signedRequest(JSON.stringify(value), { id: value.id })
+  const early = (raw: ArrayBuffer, count: number) => { pending = earlyHandoff(raw, count, writer, work) }
+  assert.equal((await acceptWebhook(request(), testSecret, {
+    async send() { throw new Error('offline') },
+  }, logger, early)).status, 503)
+  assert.equal(pending, undefined)
+  assert.equal((await acceptWebhook(request(), testSecret, queue, logger, early)).status, 202)
+  await pending
+  assert.equal(jobs.length, 1)
+  let acked = false
+  await consumeMessages([{ body: sent[0], attempts: 1, ack() { acked = true }, retry() { assert.fail() } }],
+    writer, work, logger)
+  assert.ok(acked)
+  assert.equal(jobs.length, 2)
+  assert.equal(jobs[0], jobs[1])
+  assert.equal(receipts[0], receipts[1])
+  await earlyHandoff(sent[0].buffer, 1, writer, work)
+  assert.equal(jobs.length, 2)
+})

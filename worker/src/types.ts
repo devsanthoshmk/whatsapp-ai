@@ -31,6 +31,7 @@ export interface WorkEnv {
   DB: WorkDb
   PI_JOBS?: PiJobNamespace
   WORK_PI_ENABLED?: string
+  WORK_LOADING_REACTIONS_ENABLED?: string
   WORK_PI_ALL_CHATS_ENABLED?: string
   WORK_PI_JID_ALLOWLIST?: string
   WORK_PI_LIVE_CANARY?: string

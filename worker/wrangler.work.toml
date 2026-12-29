@@ -41,6 +41,7 @@ new_sqlite_classes = ["PiWorkJob"]
 
 [vars]
 WORK_PI_ENABLED = "false"
+WORK_LOADING_REACTIONS_ENABLED = "false"
 WORK_PI_GOOGLE_GEMMA_ENABLED = "false"
 # Explicit production opt-in for ordinary DMs and groups. Off by default.
 WORK_PI_ALL_CHATS_ENABLED = "false"

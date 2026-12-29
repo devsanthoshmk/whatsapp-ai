@@ -80,6 +80,7 @@ export async function acceptWebhook(
   secret: string | undefined,
   queue: { send(raw: Uint8Array<ArrayBuffer>, options: QueueSendOptions): Promise<unknown> },
   logger: Logger = defaultLogger,
+  onAcceptedUpsert?: (raw: ArrayBuffer, count: number) => void,
 ): Promise<Response> {
   if (new URL(request.url).pathname !== '/events') return noContent(404)
   if (request.method !== 'POST') return noContent(405, { Allow: 'POST' })
@@ -107,11 +108,16 @@ export async function acceptWebhook(
   if (!parsed.ok) return reject(logger, parsed.code, 400)
   if (parsed.value.id !== id) return reject(logger, 'event_id_mismatch', 400)
 
+  // Queue.send may transfer its buffer. Keep the authenticated original for early handoff.
+  const early = parsed.value.event === 'messages.upsert' && onAcceptedUpsert
   const bytes = raw.byteLength
   try {
-    await queue.send(new Uint8Array(raw), { contentType: 'bytes' })
+    await queue.send(new Uint8Array(early ? raw.slice(0) : raw), { contentType: 'bytes' })
   } catch {
     return reject(logger, 'enqueue_failed', 503)
+  }
+  if (early) {
+    try { early(raw, parsed.value.itemCount) } catch { /* The queued copy owns recovery. */ }
   }
   logger.info('event_accepted', {
     name: parsed.value.event, items: parsed.value.itemCount, bytes,

@@ -11,6 +11,7 @@ import { isOperatorAlert, reportOperatorBudgets } from './operator-alerts.ts'
 import { PI_TRANSCRIPT_MS } from './pi-contract.ts'
 import { activePiCanary, piCanaryFingerprint } from './pi-canary.ts'
 import type { PiJobState, PiRunInput, PiRunResult, PiSource } from './pi-contract.ts'
+import { startReactions } from './pi-reactions.ts'
 import { captureHistory } from './pi-history.ts'
 import { effectKeyFor } from './run.ts'
 import type { WorkEnv } from './types.ts'
@@ -173,7 +174,7 @@ function resolvePiChat(key: HandoffItem['key']) {
 
 async function runItem(
   env: WorkEnv, item: HandoffItem, sessionId: string, receivedAt: number,
-  preview: PreviewRow | null, now: number, live: ReadonlySet<string>, historyChats: ReadonlySet<string>,
+  preview: PreviewRow | null, now: number, live: ReadonlySet<string>, historyChats: ReadonlySet<string>, ctx?: ExecutionContext,
 ): Promise<{ receipt: PreviewReceipt; created: boolean } | null> {
   if (!scopedText(item) || isOperatorAlert(item)) return null
   // The bridge assigns this ID before messages.text can echo, including across restarts.
@@ -207,6 +208,7 @@ async function runItem(
   const effectKey = await effectKeyFor(sessionId, item.key)
   const id = await hash(preview ? [source, preview.id, effectKey] : [source, effectKey])
   const input: PiRunInput = {
+    ...(!matched && env.WORK_LOADING_REACTIONS_ENABLED === 'true' && { triggerKey: item.key }),
     jobId: id,
     scope: { sessionId, chatJid, previewId: matched?.id ?? null, source },
     expiresAt: now + PI_TRANSCRIPT_MS,
@@ -242,12 +244,26 @@ async function runItem(
     }
   }
   const active = row.expires_at > now
-  if (active && input.history) {
-    await captureHistory(env.DB, input.history, id, item.text, now)
+  // Only the admission winner starts a timeline, even during concurrent redelivery.
+  const finish = active && created ? startReactions(env, input) : undefined
+  let result: PiRunResult = { state: 'failed' }
+  try {
+    if (active && input.history) {
+      await captureHistory(env.DB, input.history, id, item.text, now)
+    }
+    if (active) result = await stub.run({ ...input, expiresAt: row.expires_at })
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') {
+      result = { state: 'failed', failureCode: 'pi_model_timeout' }
+    }
+    throw error
+  } finally {
+    if (finish) {
+      const done = finish(result)
+      if (ctx) ctx.waitUntil(done)
+      else await done
+    }
   }
-  const result = active
-    ? await stub.run({ ...input, expiresAt: row.expires_at })
-    : { state: 'failed' as const }
   await env.DB.prepare("UPDATE work_pi_jobs SET state = ? WHERE id = ? AND state = 'admitted'")
     .bind(result.state, id).run()
   return {
@@ -273,7 +289,7 @@ async function processPi(
     const live = parseAllowlist(env.WORK_PI_JID_ALLOWLIST)
     const historyChats = parseAllowlist(env.WORK_PI_HISTORY_JID_ALLOWLIST)
     const work = envelope.items.map(item =>
-      runItem(env, item, sessionId, receivedAt, preview, now, live, historyChats))
+      runItem(env, item, sessionId, receivedAt, preview, now, live, historyChats, ctx))
     for (const result of await Promise.allSettled(work)) {
       if (result.status === 'rejected') {
         pending = true

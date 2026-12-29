@@ -12,6 +12,7 @@ const schema = [
   '0005_work_jobs.sql', '0006_work_retention_index.sql', '0007_group_tool_usage.sql',
   '0008_work_pi.sql', '0009_work_pi_history.sql', '0010_work_pi_context.sql', '0011_work_pi_canary.sql',
   '0012_work_pi_resources.sql', '0013_work_pi_google_gemma.sql', '0014_work_pi_admission_alerts.sql',
+  '0015_work_pi_reactions.sql',
 ].map(name => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8')).join('\n')
 
 class SqliteStatement implements WorkStatement {

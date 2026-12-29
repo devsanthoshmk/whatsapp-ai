@@ -1,0 +1,1 @@
+ALTER TABLE work_daily_usage ADD COLUMN pi_reactions INTEGER NOT NULL DEFAULT 0;

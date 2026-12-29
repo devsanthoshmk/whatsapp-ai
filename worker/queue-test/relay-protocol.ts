@@ -4,7 +4,7 @@ const encoder = new TextEncoder()
  * Operations the relay may execute. Keep in sync with `bridge/src/link.ts` and the contract
  * in `docs/bridge.md`.
  *
- * `groups.create` and `messages.text` are the only mutations. They are allowlisted but
+ * `groups.create`, `messages.react` and `messages.text` are the only mutations. They are allowlisted but
  * additionally gated by RELAY_MUTATIONS_ENABLED (default false), both here and in the bridge,
  * so a read-only deployment still refuses them. No other operation is widened.
  */
@@ -38,12 +38,14 @@ export const relayOperations: ReadonlySet<string> = new Set([
   'groups.list',
   'groups.metadata',
   'groups.requests',
+  'messages.react',
   'messages.text',
 ])
 
 /** Mutations require the separate gate, even though they are allowlisted. */
 export const relayMutationOperations: ReadonlySet<string> = new Set([
   'groups.create',
+  'messages.react',
   'messages.text',
 ])
 

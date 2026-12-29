@@ -176,6 +176,34 @@ Only a live text message in an ordinary DM or group can become work:
 - No provider key is needed or stored; Workers AI uses the account binding. Prompts, replies,
   JIDs and message IDs never reach logs.
 
+## Loading reactions
+
+With `WORK_LOADING_REACTIONS_ENABLED=true` (default off), a live Pi job reacts to
+the original trigger key through private `messages.react` under the same gates as replies.
+Preview, synthetic and completed replay jobs skip this path. Each step has a distinct
+idempotency key. Reactions can replace a personal reaction from the linked account.
+
+The first admission starts 🌑 concurrently with history capture, before the job
+object starts inference. Only the admission winner starts reactions. Trigger,
+preview, duplicate and budget checks still apply. Even a fast completion waits
+for the first reaction before replacing it, without delaying the text reply.
+
+Advance every two seconds through 🌘 🌗 🌖 🌕 🌔 🌓 🌒, repeating
+until 30 seconds. Skip busy frames and hold the last moon after the cap. Leave ✨ after
+a confirmed send, 🥀 on failure and ⏱️ on model or harness timeout. Clear the moon for
+unknown delivery. The final request waits for any outstanding moon. Reactions are
+best effort. A crash, lost link or closed gate can leave the last reaction in place.
+
+Migration `0015` adds a daily counter. Reserve two slots for the first moon and outcome,
+then one per extra frame, up to 16 per job and 32 per UTC day, separate from text sends.
+Exhaustion skips additional frames or new animations. Each reservation uses one D1
+statement, up to 128 estimated writes/day and one integer per daily usage row.
+At 160 KiB per attempt allow 5 MiB/day (155 MiB per 31 days) extra bridge egress.
+With one small echo per attempt, estimate 96 Queue operations, under 200 Worker and
+200 DO requests, and about 80 GB-s at 128 MiB and 20 seconds per relay attempt,
+before retries and other echoes. No additional AI calls or neurons. Allow for seven
+days of bridge receipts and verify combined usage before enabling.
+
 ## Reply path
 
 The Worker reaches the bridge only through the Phase 2 relay's **private** work route. It is a

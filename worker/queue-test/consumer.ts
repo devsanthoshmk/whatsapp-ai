@@ -38,7 +38,7 @@ export interface QueueMessage {
   retry(options?: { delaySeconds?: number }): void
 }
 
-async function digestHex(raw: QueueBytes): Promise<string> {
+export async function digestHex(raw: QueueBytes): Promise<string> {
   const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw)
   const view = new Uint8Array(bytes.byteLength)
   view.set(bytes)

@@ -49,6 +49,8 @@ test('relay only accepts status and allowlisted read operations', () => {
   assert.equal(relayRequestAllowed('POST', '/v1/operations/account.privacy'), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text', true), true)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.react'), false)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.react', true), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.create'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.create', true), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.participants', true), false)
@@ -65,8 +67,8 @@ test('relay only accepts status and allowlisted read operations', () => {
   assert.ok(relayOperations.size > 0)
 })
 
-test('only the two reviewed mutations are allowlisted, and no wider operation is', () => {
-  assert.deepEqual([...relayMutationOperations].sort(), ['groups.create', 'messages.text'])
+test('only the three reviewed mutations are allowlisted, and no wider operation is', () => {
+  assert.deepEqual([...relayMutationOperations].sort(), ['groups.create', 'messages.react', 'messages.text'])
   assert.equal(relayOperations.has('groups.create'), true)
   assert.equal(relayOperations.has('messages.text'), true)
   assert.equal(relayOperations.has('groups.participants'), false)

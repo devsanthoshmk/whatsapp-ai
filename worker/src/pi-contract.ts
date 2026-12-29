@@ -1,3 +1,4 @@
+import type { HandoffKey } from './envelope.ts'
 import type { PiHistoryContext } from './pi-history.ts'
 
 export const PI_MODEL = '@cf/google/gemma-4-26b-a4b-it'
@@ -22,6 +23,7 @@ export interface PiConversationScope {
 }
 
 export interface PiRunInput {
+  triggerKey?: HandoffKey
   scope: PiChatScope
   jobId: string
   text: string

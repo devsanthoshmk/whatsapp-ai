@@ -21,6 +21,24 @@ Bridge (Phase 1)
 The queue is the first durable owner. The bridge may drop an event before the queue accepts
 it; there is no local outbox. Once accepted, Cloudflare owns retries and retention.
 
+## Early handoff for AI mentions
+
+After a successful enqueue, live ingress uses `waitUntil` to normalize signed upserts.
+For the first chunk containing a possible AI mention with a session, ingress records
+the same full-envelope digest as the consumer. Only a new receipt starts an immediate
+private Work handoff. Work owns trigger validation, previews, admission and effects.
+The HTTP response does not wait for Work. The ordinary consumer always processes
+every chunk and owns acknowledgment, retries and recovery. A candidate can therefore
+have two receipt deliveries even without a Queue retry.
+
+At 500 single-message events/day, even if all match, allow up to 500 extra private
+Work requests, 500 receipt RPCs and 500 duplicate counter updates. An overlapping
+job can add a job RPC and a history insert attempt. At 25 seconds per job RPC and
+128 MiB, 175 admitted jobs add up to about 547 GB-s. Allow roughly 5,000 extra
+indexed D1 row reads and up to 500 session refresh attempts. The same admission
+and job IDs keep AI, reaction and reply budgets unchanged. No new Queue messages,
+retained payloads or external network calls are required.
+
 ## Intake contract
 
 The ingress Worker exposes `POST /events`:
@@ -101,6 +119,11 @@ else. Do not add payload inspection in the intake path.
 | `404` / `405` | Wrong path / method. |
 
 ## Consumer contract
+
+The live consumer uses a zero-second batch timeout so an isolated trigger
+does not wait for another event. Up to five queued events can still arrive together.
+At 500 events/day, expect up to 500 consumer invocations before retries, already
+included in the one-batch-per-event estimate below. Queue operations are unchanged.
 
 The consumer is event-agnostic:
 
@@ -294,7 +317,7 @@ The deployed `chat-assist-event-queue` serves:
 
 The mutation surface is **not** on this public fetch. It is a named entrypoint,
 `WorkRelayEntrypoint`, reachable only through the Phase 3 `RELAY` service binding. `POST
-/work/v1/operations/messages.text` or `POST /work/v1/operations/groups.create` on the
+/work/v1/operations/messages.text`, `POST /work/v1/operations/messages.react` or `POST /work/v1/operations/groups.create` on the
 workers.dev URL returns `404`; the entrypoint then requires the work token, mutation gate,
 session and idempotency key.
 
@@ -308,8 +331,8 @@ socket that received it.
 
 The mutation entrypoint is not a wider public surface. It additionally requires
 `x-work-caller: HMAC-SHA-256("v1.work", secret)`, a valid `Idempotency-Key` (16–128 characters
-from the safe alphabet), and `RELAY_MUTATIONS_ENABLED === "true"`. Only two operations pass
-admission: `messages.text` and `groups.create`. The public `/link` path denies any mutation
+from the safe alphabet), and `RELAY_MUTATIONS_ENABLED === "true"`. Only three operations pass
+admission: `messages.text`, `messages.react` and `groups.create`. The public `/link` path denies any mutation
 even when the gate is on. The relay protocol forwards the same `Idempotency-Key` to the
 bridge link frame; the bridge validates it before calling the operation.
 

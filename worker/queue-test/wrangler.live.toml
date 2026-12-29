@@ -30,7 +30,7 @@ queue = "chat-assist-whatsapp-events"
 [[queues.consumers]]
 queue = "chat-assist-whatsapp-events"
 max_batch_size = 5
-max_batch_timeout = 1
+max_batch_timeout = 0
 max_retries = 3
 dead_letter_queue = "chat-assist-whatsapp-events-dlq"
 

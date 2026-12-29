@@ -19,6 +19,10 @@ Phase 1 — E2 bridge (one Baileys socket)
   → WhatsApp
 ```
 
+For a possible AI mention, Phase 2 can hand off the first matching chunk immediately
+after durable enqueue and receipt recording. The regular consumer still owns recovery
+and acknowledgment. See [early handoff](queue.md#early-handoff-for-ai-mentions).
+
 ## Phase boundaries
 
 | Phase | Owns | Must not do |

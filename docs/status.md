@@ -4,7 +4,30 @@
 **Source of truth:** this page. Phase contracts are in [`bridge.md`](bridge.md),
 [`queue.md`](queue.md) and [`worker.md`](worker.md).
 
-**Last verified:** 2026-12-29 UTC for the bridge and Work rollout.
+**Last verified:** 2026-12-29 UTC for the Bridge, Queue and Work rollout.
+
+## Loading reactions deployed 2026-12-29 UTC
+
+Queue now starts [early handoff](queue.md#early-handoff-for-ai-mentions) for possible
+AI mentions after durable enqueue. The previous two live jobs reached Work after
+4.1 and 5.5 seconds. Post-rollout phone timing remains unverified. To undo early
+handoff alone restore Queue `dc154bcc-e1e1-41d1-95fa-e1dd26b7d5d2`.
+
+The live consumer now has a verified zero batch wait. Work starts the first
+moon at admission before history capture and job startup. To undo only the timing
+change, restore Work `9dc1b21d-b3f6-47aa-a37d-570120c68190` and set the Queue
+consumer batch timeout back to one second.
+
+Bridge and Queue allow gated reactions. Work has `WORK_LOADING_REACTIONS_ENABLED=true`
+at 100% with migration `0015` applied. The bridge reconnected to the same session,
+the public reaction route returned 404 and the Queue backlog was empty. The prior
+Worker bindings were preserved. A live phone trigger was not verified before rollout.
+See [reaction behavior and limits](worker.md#loading-reactions).
+
+For rollback restore Work `9479f925-2de5-4537-ab0d-815a3c1b6a74`, then Queue
+`62f62325-3ee2-4885-b0de-114a6ccc6fa8`. If reverting the bridge, restore
+`dist/src/link.pre-moon-20261229` as `dist/src/link.js` and restart. Leave
+the additive migration installed.
 
 ## Manual outgoing triggers deployed 2026-12-29 UTC
 
@@ -24,9 +47,9 @@ gates are enabled, and `chat-assist-work` is serving the all-chats build with Go
 primary routing, Workers AI fallback, history, conversation state, keyed Tavily public
 search and operator alerts enabled. Group creation remains gated off.
 
-**Checkout checks (2026-12-26):** `sh scripts/check.sh` passed all strict type checks and
-198 tests (bridge 14, Work 111, Queue 73); `git diff --check` passed and the Work deploy
-bundle builds locally. Migrations `0001`–`0014` are applied; the all-chats and raw
+**Checkout checks (2026-12-29):** `sh scripts/check.sh` passed all strict type checks and
+205 tests (bridge 14, Work 117, Queue 74); `git diff --check` passed and the Work deploy
+bundle builds locally. Migrations `0001`–`0015` are applied; the all-chats and raw
 model-markup changes add no migration.
 
 ## Live resource state
@@ -35,10 +58,10 @@ model-markup changes add no migration.
 | --- | --- | --- |
 | GCP VM | `whatsapp-baileys-vm`, `us-central1-a` | RUNNING; `chat-assist-bridge.service` active, linked, state `open`; `link.connected: true`; `RELAY_MUTATIONS_ENABLED=true`. Old `whatsapp-baileys.service` disabled/inactive. |
 | Cloudflare Worker | `whatsapp-ai-worker` | Deployed legacy engine; idle rollback only. |
-| Cloudflare Worker | `chat-assist-event-queue` | Active version `62f62325-3ee2-4885-b0de-114a6ccc6fa8` (same script etag as prior `3fe8fc52-ba01-4efd-adfd-d47ae2bdcee7`); `RELAY_MUTATIONS_ENABLED=true`. Private named `WorkRelayEntrypoint`; public `/work` remains `404`. |
-| Cloudflare Worker | `chat-assist-work` | Active version `9479f925-2de5-4537-ab0d-815a3c1b6a74`; no public routes, `workers_dev=false`, `preview_urls=false`. |
-| Queue | `chat-assist-whatsapp-events` | 24 h retention, batch 5, 3 retries; dead-letter `chat-assist-whatsapp-events-dlq` has no consumer. |
-| D1 | `whatsapp-ai-db` | Migrations `0001`–`0014` applied. Work holds bounded Pi jobs, previews, history, conversation state, public usage, Google usage and alert ledgers. |
+| Cloudflare Worker | `chat-assist-event-queue` | Active version `70c90aff-97ff-4ca1-b66e-32ba0fab8a75`; `RELAY_MUTATIONS_ENABLED=true`. Private named `WorkRelayEntrypoint`; public `/work` remains `404`. |
+| Cloudflare Worker | `chat-assist-work` | Active version `f73291bc-5798-4f16-8ce5-446e917f7bbe`; no public routes, `workers_dev=false`, `preview_urls=false`. |
+| Queue | `chat-assist-whatsapp-events` | 24 h retention, batch 5, zero batch wait, 3 retries; dead-letter `chat-assist-whatsapp-events-dlq` has no consumer. |
+| D1 | `whatsapp-ai-db` | Migrations `0001`–`0015` applied. Work holds bounded Pi jobs, previews, history, conversation state, public usage, Google usage and alert ledgers. |
 | Durable Objects | `QueueReceipts`, `BridgeLink`, `PiWorkJob` | Receipts only; hibernating single-bridge relay; SQLite per-job Pi state. |
 | Cron | `chat-assist-work` | Hourly bounded retention purge and stored-reply recovery; no model calls. |
 

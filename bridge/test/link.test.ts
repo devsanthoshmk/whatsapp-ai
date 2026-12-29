@@ -13,6 +13,8 @@ test('link token is an HMAC of the labelled purpose and the allowlist is read-on
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.list'), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.text', true), true)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.react'), false)
+  assert.equal(relayRequestAllowed('POST', '/v1/operations/messages.react', true), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.create'), false)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.create', true), true)
   assert.equal(relayRequestAllowed('POST', '/v1/operations/groups.participants', true), false)

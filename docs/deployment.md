@@ -181,15 +181,16 @@ Deploy:
    `worker/migrations/0005_work_jobs.sql`, `0006_work_retention_index.sql` and
    `0007_group_tool_usage.sql`, `0008_work_pi.sql`, `0009_work_pi_history.sql`,
    `0010_work_pi_context.sql`, `0011_work_pi_canary.sql`, `0012_work_pi_resources.sql`,
-   `0013_work_pi_google_gemma.sql` and `0014_work_pi_admission_alerts.sql` statements as a batch
+   `0013_work_pi_google_gemma.sql`, `0014_work_pi_admission_alerts.sql` and
+   `0015_work_pi_reactions.sql` statements as a batch
    and insert their rows into
    `d1_migrations`. The first creates `work_envelopes`, `work_jobs`, `work_daily_usage` and
    `work_meta` plus their indexes; the second adds the retention index on
    `work_jobs(created_at)`; the third adds the `group_tools` counter to `work_daily_usage`
    with default `0`. The fourth adds the Pi job and preview tables, and the fifth adds Pi
-   history and its indexes. The final five add Pi context, the unique live-canary claim index,
-   resource reservation columns, the Google usage ledger, the Pi admission trigger and operator
-   alert tables. Preserve the complete `CREATE TRIGGER … END` statement in the API batch.
+   history and its indexes. The final six add Pi context, the unique live-canary claim index,
+   resource reservation columns, the Google usage ledger, the Pi admission trigger, operator
+   alert tables and the reaction counter. Preserve the complete `CREATE TRIGGER … END` statement in the API batch.
    Apply pending migrations before deploying the build with the
    `PI_JOBS` binding, including deployments with the Pi gate closed.
 2. Set `WORK_TEST_JID_ALLOWLIST` to the intended chat JIDs for this deployment. The committed
@@ -266,7 +267,7 @@ the free rate-limited keyless Search API when no key is configured. The Worker e
 no key to the model or logs. Optional skill selectors stay disabled:
 `clef` requires `WORK_PI_SKILL_SELECTOR_APPROVED=true`, and `gemini` requires synthetic-only
 provenance, `WORK_PI_GEMINI_DECISIONS_VERIFIED=true` and a bounded
-`WORK_PI_GEMINI_API_KEY` secret. Apply pending migrations through `0014` before deploying a
+`WORK_PI_GEMINI_API_KEY` secret. Apply pending migrations through `0015` before deploying a
 build with the `PI_JOBS` binding.
 
 For manual outgoing triggers, deploy the bridge with reserved text IDs first.
@@ -314,6 +315,14 @@ preview. Submit an `@AI` or `@assist` prompt and a replay, and compare the D1 us
 ledger for a single Google reservation. Exercise a bounded Workers AI fallback.
 Close the Google gate after a temporary test. Revoke temporary keys in AI Studio
 and remove their secret binding when no approved caller uses them.
+
+### Loading reactions
+
+Roll out Bridge and Queue before enabling Work reactions. Apply migration `0015`,
+review [reaction capacity](worker.md#loading-reactions) against shared headroom and
+test one live canary before wider use. Verify reaction replacement, terminal status,
+echo traffic and reply latency. Set `WORK_LOADING_REACTIONS_ENABLED=false` to roll back.
+Leave the additive counter in place.
 
 ### Operator alerts
 

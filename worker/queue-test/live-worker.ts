@@ -5,6 +5,8 @@ import { BridgeLink } from './relay.ts'
 import {
   linkToken, publicOperationName, relayMutationOperations, relayOperations, safeEqual,
 } from './relay-protocol.ts'
+import { earlyHandoff } from './early-handoff.ts'
+import { createWorkClient } from './work-client.ts'
 import { acceptWebhook } from './webhook.ts'
 import type { QueueBytes } from './webhook.ts'
 import {
@@ -28,7 +30,7 @@ export class WorkRelayEntrypoint extends WorkerEntrypoint<Env> {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url)
     const path = url.pathname
 
@@ -37,7 +39,11 @@ export default {
     // secret, and the hex normalizer would break a rollback.
     const legacySecret = env.WEBHOOK_SECRET ?? env.WEBHOOK_KEY
     if (path === '/events') {
-      return acceptWebhook(request, eventsSecret, env.WHATSAPP_EVENTS)
+      const work = createWorkClient(env.WORK)
+      return acceptWebhook(request, eventsSecret, env.WHATSAPP_EVENTS, undefined,
+        work && ((raw, count) => ctx.waitUntil(earlyHandoff(
+          raw, count, env.RECEIPTS.getByName('queue-test'), work,
+        ).catch(() => undefined))))
     }
     if (path === '/bridge/v2/archive') {
       return forwardArchive(request, legacySecret, env.WHATSAPP_EVENTS,

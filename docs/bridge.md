@@ -21,7 +21,7 @@ handles QR/phone-code pairing. It does **not** run AI, store chat history or sea
 - Command receipts live for seven days. An unresolved mutation stays reserved for manual
   reconciliation.
 - The HTTP API binds to `127.0.0.1:8788` by default and uses bearer authentication.
-- An optional outbound WSS link exposes read-only operations and the two gated mutations to the
+- An optional outbound WSS link exposes read-only operations and the three gated mutations to the
   queue Worker without an inbound port or Tunnel.
 
 Local use:
@@ -57,10 +57,10 @@ set, or without `WEBHOOK_URL`, fails instead of silently widening. A fresh bridg
 `state: "operator_required"`.
 
 `RELAY_MUTATIONS_ENABLED` is the bridge's own relay mutation gate and defaults to false. While
-false, the outbound link refuses both allowlisted mutations even when the queue's gate is on.
+false, the outbound link refuses all allowlisted mutations even when the queue's gate is on.
 A request for one of those known mutations is then `403 mutations_disabled`; an operation
 outside the allowlist is `403 operation_not_allowed`. Turning it on exposes only
-`messages.text` and `groups.create`; every other mutation, media download and pairing stays on
+`messages.text`, `messages.react` and `groups.create`; every other mutation, media download and pairing stays on
 the loopback bearer API.
 
 ## Worker contract
@@ -158,8 +158,8 @@ within 10 seconds. The token is HMAC-SHA-256 over `v1.hello` keyed by `WEBHOOK_K
 `WEBHOOK_SECRET` when only that is set on the queue Worker).
 
 The relay may call `GET /v1/status`, the read-only operations listed in
-`bridge/src/link.ts` (mirrored in `worker/queue-test/relay-protocol.ts`) and exactly two
-mutations: `messages.text` and `groups.create`. Both mutations also require the bridge gate
+`bridge/src/link.ts` (mirrored in `worker/queue-test/relay-protocol.ts`) and exactly three
+mutations: `messages.text`, `messages.react` and `groups.create`. All three mutations also require the bridge gate
 `RELAY_MUTATIONS_ENABLED=true`, an `Idempotency-Key` and `X-Bridge-Session-Id`; only the queue
 Worker's named `WorkRelayEntrypoint` supplies them, and its own `RELAY_MUTATIONS_ENABLED` gate
 must be on too. A disabled gate on either side reports `mutations_disabled`; an operation
@@ -216,7 +216,7 @@ approval.
 - Recent message cache is 256 entries, not a chat archive.
 - Media download through the bridge is bounded to about 192 KiB and 15 seconds.
 - One socket; starting a pairing attempt replaces the previous connection.
-- The relay exposes only `messages.text` and `groups.create` as gated mutations. Every other
+- The relay exposes only `messages.text`, `messages.react` and `groups.create` as gated mutations. Every other
   mutation still needs a reviewed allowlist entry, idempotency and a session check.
 - Deployment steps are in [`deployment.md`](deployment.md); current deployed state is in
   [`status.md`](status.md).

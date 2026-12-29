@@ -5,8 +5,9 @@ import { createAssistantMessageEventStream } from '@earendil-works/pi-ai/utils/e
 import { Harness } from '@earendil-works/pi-durable'
 import { PiHarness } from 'agents/harness/pi'
 import { Lifecycle } from 'agents/lifecycle'
-import { AI_TIMEOUT_MS, parseAllowlist, piChatAllowed, readConfig, utcDay } from './config.ts'
+import { AI_TIMEOUT_MS, readConfig, utcDay } from './config.ts'
 import { buildPrompt, isAiRateLimit, MAX_OUTPUT_TOKENS } from './ai.ts'
+import { liveDispatchAllowed } from './pi-reactions.ts'
 import { reservePiResources } from './pi-budget.ts'
 import { canDispatchPiLive } from './pi-canary.ts'
 import { logger } from './log.ts'
@@ -440,11 +441,7 @@ export class PiWorkJob extends DurableObject<WorkEnv> {
     }
     return {
       dispatch: async intent => {
-        if (this.env.WORK_PI_ENABLED !== 'true' || this.env.REPLY_ENABLED !== 'true' ||
-          !piChatAllowed(
-            scope.chatJid, parseAllowlist(this.env.WORK_PI_JID_ALLOWLIST), this.env.WORK_PI_ALL_CHATS_ENABLED,
-          ) ||
-          !canDispatchPiLive(this.env.WORK_PI_LIVE_CANARY, input.canaryFingerprint, Date.now())) return 'disabled'
+        if (!liveDispatchAllowed(this.env, input)) return 'disabled'
         const relay = createRelaySender(this.env.RELAY, this.env.RELAY_CALLER_KEY)
         if (!relay) return 'disabled'
         if (!await reservePiResources(this.env, 'relay', Date.now())) {
