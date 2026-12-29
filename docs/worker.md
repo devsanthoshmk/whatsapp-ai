@@ -6,12 +6,15 @@ path.
 deployed; [`bridge.md`](bridge.md) for the bridge API; [`queue.md`](queue.md) for intake,
 retries and the handoff sender.
 
-## Implemented slice (2026-12-14)
+## Implemented paths
 
-The first production-shaped slice is a separate Worker, `chat-assist-work`, in `worker/src`.
-It has **no public route** and `workers_dev = false`; the only current caller is the Phase 2
-consumer through a `WORK` service binding. A second internal route serves one explicit tool,
-`groups.create`, but it is neither on a public URL nor wired to the AI loop.
+The first production-shaped slice (2026-12-14) is a separate Worker, `chat-assist-work`, in
+`worker/src`. It has **no public route** and `workers_dev = false`; the only current caller is
+the Phase 2 consumer through a `WORK` service binding. A second internal route serves one
+explicit tool, `groups.create`, but it is neither on a public URL nor wired to the AI loop.
+The opt-in Pi Durable pipeline below adds bounded repo skills, a typed read-only tool DAG,
+same-chat conversation state, history and public research, all behind disabled-by-default
+gates.
 
 ```text
 Phase 2 consumer
@@ -24,10 +27,11 @@ Phase 2 consumer
   → Phase 2 acks only when the handoff accepted and every owned job is stable
 ```
 
-What this slice deliberately does **not** do: a model-driven tool loop, context retrieval,
-history, media, or effects for events other than live text upserts. Those remain the target
-contract below and are not built yet. The one tool route is a separate, directly called
-internal surface and never runs inside a model call.
+What this legacy slice deliberately does **not** do: a model-driven tool loop, context
+retrieval, history, media, or effects for events other than live text upserts. Those remain
+the target contract below; the Pi Durable pipeline implements bounded versions behind its own
+gates. The `groups.create` route is a separate, directly called internal surface and never
+runs inside a model call.
 
 ## Handoff contract
 
@@ -120,7 +124,7 @@ D1 tables (additive migrations `0005_work_jobs.sql`, `0006_work_retention_index.
 
 Only a live text message in an ordinary DM or group can become work:
 
-- `fromMe: true` is skipped (`from_me`).
+- Legacy intake skips `fromMe: true` (`from_me`). Pi accepts manual messages in either direction.
 - Non-text content, an empty text after trimming, status/broadcast/newsletter chats and any
   chat outside the allowlist are skipped (`non_text`, `unsupported_chat`,
   `chat_not_allowlisted`). Phase 2 still sends them as `unsupported` items so the envelope
@@ -273,38 +277,385 @@ Gates and guarantees:
   `429 daily_group_tool_cap`.
 - The tool never picks participants or a subject itself; a caller supplies them explicitly.
 
+## Pi Durable pipeline
+
+`WORK_PI_ENABLED=true` selects Pi for the private `/v1/handoff` path and pauses legacy job
+recovery. With Pi selected, a triggered plain-text DM or group message can run in a matching preview
+window when `fromMe` is explicit. This lets an operator exercise an own-account message if
+the bridge and Queue deliver it as a `notify` upsert. Live runs use exact
+`WORK_PI_JID_ALLOWLIST` entries by default. Set `WORK_PI_ALL_CHATS_ENABLED=true` to
+opt in to phone-number DMs (`@s.whatsapp.net`), linked-ID DMs (`@lid`) and groups
+(`@g.us`). Status, broadcasts, newsletters, hosted chats and malformed JIDs are excluded.
+Ordinary DMs may carry an optional device suffix and groups may use numeric or legacy
+hyphenated IDs. An unset or false flag requires the exact allowlist, which supports up to
+20 phone-number or group JIDs.
+Live runs follow the direction and fingerprint rules in [One-shot live canary](#one-shot-live-canary).
+Any participant in an eligible chat can invoke Pi with `@AI` or `@assist` in a
+plain-text message. Mentions are case-insensitive and can appear anywhere at token
+boundaries, such as `@AI: hello`, `@AI. What is the weather?` or `Hey @assist, help`.
+Pi strips all matched mentions and adjacent separators, preserves sentence punctuation
+before a trailing mention, normalizes whitespace and preserves useful line breaks. An
+ordinary message or a mention with no prompt creates no job, history, conversation or
+model activity. Preview and synthetic events use the same rule. Operator alerts are
+filtered before trigger parsing. The existing handoff session tracking and preview request
+meter still apply. With all-chats mode off and an empty live allowlist, Pi runs only
+scoped previews. Preview sessions still require an exact session and phone-number or group
+JID. A legacy job already admitted for the same session and full WhatsApp key blocks a
+second bridge effect.
+
+D1 records the stable job ID, provenance, preview ID, UTC admission day, expiry and terminal
+state. Job counts are telemetry. Resource reservations govern admission. Job identity uses the full WhatsApp
+message key and bridge session. Synthetic identity includes its preview ID. Five normalized
+items can run concurrently in one handoff. Independent per-item inserts and lookups avoid
+D1's five-term compound `SELECT` limit. The extra legacy rollback lookup uses one
+`json_each` query across the chunk. Job count and expiry indexes bound ownership lookups.
+
+A private SQLite Durable Object owns each Pi run and its transcript. Live and preview objects
+use distinct names. Pi accepts one operation and runs up to three model stages
+(`PI_MODEL_STAGES=3`): an initial Gemma completion and up to two follow-up completions after
+model tool calls. It caps input at 2,000 prompt characters and requests up to 256 output tokens.
+Workers AI pins `@cf/google/gemma-4-26b-a4b-it`, caps each serialized request at
+12,288 bytes, waits up to ten seconds and disables provider output storage. The main model is offered only two typed tools, `load_skill` and
+`execute`; the final stage has no callable tools. Model text carrying raw control markup such
+as tool-call tokens is rejected as `pi_invalid_model_output` instead of becoming a reply.
+Preview and production use the same model,
+prompts, context, skills, tools, budgets and follow-up semantics; a preview only captures
+the effect instead of dispatching it.
+
+The DO commits a distinct attempt marker for each model stage before the atomic shared
+D1 reservation and before model I/O. Each Workers AI call reserves using the serialized
+request size as an input token bound, plus 1,024 tokens of model template allowance
+and all 256 output tokens, rounded up at published rates. A 2 KiB request reserves 35
+neurons, and the 12 KiB request ceiling reserves 129. Pi and legacy share the same
+9,000-neuron default. A failed or interrupted stage can spend its reservation and lose the
+answer. It cannot spend twice on redelivery. A separate durable claim allows at most one
+history retrieval per job, and public operation attempts are marked before their daily
+reservation. An interrupted registry tool is reported to Pi as interrupted. A completed DO
+result can settle an interrupted D1 update.
+
+All Pi mutations go through the typed `PiEffectDispatcher` for the stored scope. The only
+current operation is `messages.text`. Preview captures the operation and arguments privately.
+A live send rechecks the same chat allowance used for live admission and requires
+`REPLY_ENABLED`, relay authorization and the bridge and queue relay gates. The DO commits a send marker before calling the same private
+relay with a stable idempotency key. An ambiguous send settles as `reconcile` with its fixed
+relay failure code. A closed gate leaves it at `ready` with the fixed channel code (including
+`relay_budget_exhausted` or `mutations_disabled`) and can notify the operator. Pi checks the
+budget and canary gate before persisting its send marker and makes at most one relay attempt
+per job.
+
+Transcripts and captured effects expire after 24 hours from admission. Expired reads withhold
+content immediately. The hourly Work cron purges the DO's SQLite state and retains content-free
+D1 dedup records for a further 30 days. Preview windows are pruned two days after closing so
+queue retries can still classify the original handoff. Preview jobs remain segregated by
+scope and can only be retrieved through the authenticated preview API.
+
+### Google-hosted Gemma for triggered prompts
+
+When `WORK_PI_GOOGLE_GEMMA_ENABLED=true` and the API key is present, Pi prefers
+`gemma-4-31b-it` on Google's stateless `generateContent` endpoint. Each eligible
+stage sends the bounded prompt, system and skill instructions, and available same-chat
+history and conversation references. This is an external disclosure of chat content.
+Enable the route only after explicit privacy approval for the intended chats. With all-chats
+mode enabled, approval must cover eligible DMs and groups and their enabled same-chat context.
+Google may use free-tier inputs and outputs to improve its products.
+
+Work keeps raw WhatsApp JIDs, phone numbers, session IDs, API keys and cross-chat data
+out of model content sent to Google. Scope identifiers stay in Work, and requests
+containing known credentials or recognizable private identifiers in text fall back
+locally. The provider key travels in the authentication header only. Google Search
+and hosted tools are disabled. Tavily only receives separately validated public topics
+through the existing `execute` operation.
+
+Google can request a single validated `load_skill` or `execute` call where the stage
+allows tools. Pi executes it locally. A follow-up requiring the native tool transcript
+uses Workers AI because Pi does not forward the Google model parts or thought
+signatures. Public search synthesis can use a fresh Google request with flattened
+tool results as bounded reference data. The final stage has no callable tools.
+
+A closed gate, absent key, privacy rejection, quota denial, timeout, invalid output
+or request over 4 KiB falls back to one metered Workers AI call within the same durable
+stage attempt. An expired attempt closes before Workers AI fallback. Oversize requests
+and privacy rejections reach neither Google nor its
+usage ledger. Only Google quota and rate-limit failures trigger the Google budget alert.
+With all features enabled, fixed system, skill and tool instructions use about 3.3 KiB
+of the 4 KiB serialized request ceiling. Roughly 800 bytes remain for the request,
+history, conversation and tool results. Most rich-context turns therefore fall back
+to Workers AI by design to keep Google usage within the zero-cost limits.
+
+The existing D1 ledger atomically reserves one call per Google request before I/O.
+It allows two calls per rolling minute and 30 per Pacific day, including failed calls.
+The Google attempt has an eight-second deadline and a 16 KiB response cap. If its
+deadline would cross Pacific midnight, Pi falls back. At 4 KiB per request, budget
+5,000 input tokens per call and 10,000 per minute against the project's reported
+16,000 per minute. The same limits cap incremental use at 30 D1 writes and 30 fetches
+per Pacific day, with up to 120 KiB sent and 480 KiB received. Workers AI fallback uses
+the existing neuron budget. Review total use across keys in the Google project.
+[Gemma API](https://gemma.ai/deployment/gemini-api/) ·
+[Pricing](https://aistudio.google.com/docs/pricing#gemma-4) ·
+[Quotas](https://aistudio.google.com/docs/rate-limits) ·
+[Terms](https://aistudio.google.com/docs/terms#unpaid-services)
+
+### Preview API
+
+These private Work routes require `Authorization: Bearer <WORK_PI_PREVIEW_TOKEN>` and JSON.
+Use a dedicated 64-character lowercase hex secret. Services outside the Worker need an
+authorized internal transport. The Queue consumer continues using its trusted service
+binding and the existing `/v1/handoff` contract.
+
+| POST route | Request | Success |
+| --- | --- | --- |
+| `/v1/pi/preview/sessions` | `{sessionId,chatJid,ttlSeconds}` with 60–1,800 seconds | `201 {previewId,startsAt,expiresAt}`, times in epoch milliseconds |
+| `/v1/pi/preview/events` | `{previewId,envelope}`, with the normalized Work v1 envelope | `200` handoff summary plus `jobs`, with terminal captures when available |
+| `/v1/pi/preview/results` | `{previewId,jobId?}` | `200 {jobs}`, up to five recent receipts |
+
+`/v1/pi/preview/events` keeps HTTP `200` with the handoff summary, including
+`{accepted:false,retryable:true,code:"pi_resource_budget"}` when a resource guard denies a
+job; the trusted `/v1/handoff` route returns `429` for the same denial.
+
+A window binds one exact bridge session and chat. A maximum of five windows can be opened
+per UTC day and one window can be open at a time for a given scope. Bridge events are matched
+using their original `receivedAt`. Every synthetic item must match the explicit preview
+scope. A synthetic producer uses the pure Queue normalization function locally before
+calling `/events` under the preview route. The separate bearer-authenticated route assigns
+`synthetic` provenance; it never submits a signed production event. The two sources share
+Pi eligibility, admission, and execution. Each preview receipt carries the job ID, provenance,
+state and any captured effects. With the Pi gate closed, the current Worker still suppresses
+bridge items already admitted by Pi or covered by a retained preview window.
+
+The [Pi preview CLI](../README.md#pi-preview-cli) uses this API over a private Unix socket
+or an [authenticated Wrangler remote service binding](deployment.md#hosted-pi-preview).
+Hosted mode requires explicit opt-in and a pinned Cloudflare account. Work enforces the
+bearer token and scope on both transports.
+The binding targets `WorkPreviewEntrypoint`, which exposes only the three preview routes.
+Gemma requests disable hidden thinking to keep the bounded completion available for its
+visible reply or tool call. Inference failures log a fixed code without provider or chat
+text. Authenticated preview receipts can include the same fixed failure code.
+
+### One-shot live canary
+
+With `WORK_PI_LIVE_CANARY` empty, live Pi accepts explicit incoming and outgoing
+triggers, including self-chat. Before matching previews or canaries, Work skips
+outgoing messages with the [reserved bridge text ID](bridge.md). Incoming messages
+remain eligible regardless of ID format. A value
+produced by the preview CLI's `canary` command limits all live Pi admission to one exact
+bridge session, JID, explicit direction and exact incoming Work `item.text`. The
+fingerprint hashes the raw handoff text before mention removal. Include `@AI` or
+`@assist` and use unique trigger text for each run. The value carries start and expiry times
+in epoch milliseconds and permits at most a 15-minute window. Work checks both the
+original handoff receipt time and the current time. Invalid and expired values close
+live admission. Preview windows still capture matching input without a send.
+
+Operators verify the exact destination before configuring a `fromMe: true` canary. The
+CLI uses that direction for the own-number alias and only for an explicit `--from-me`
+test in other verified chats. If the bridge supplies both a linked-ID DM address and its
+phone alias, Work prefers the alias if the exact live policy accepts it or all-chats
+mode accepts both addresses. A linked-ID DM without an alias is eligible in all-chats
+mode. A matching preview window still wins. Legacy intake after a Pi rollback also checks for a retained preview
+window on the resolved alias. The same D1 statement that admits a job
+claims its fingerprint through a unique index. Concurrent copies, distinct message keys
+with the same trigger and an exact reply echo cannot claim a second job. The DO checks
+the matching live gate and expiry again before sending through the existing relay.
+The job uses the request, model and relay byte reservations and the stable bridge idempotency key.
+
+The partial D1 index adds one index entry per admitted canary. A six-send rollout can
+budget six incremental index writes and negligible retained storage within the existing
+expiration window. The canary gate adds no Worker, Queue, AI, DO or GCP call of its own.
+The operator's trigger and reply events still count against the normal traffic and job
+budgets. Follow the [canary rollout](deployment.md#hosted-pi-preview).
+
+### Pi skills
+
+Trusted repository skills live in `skills/<name>/SKILL.md`. The Worker build script
+`worker/scripts/build-skills.ts` parses and packages them into the committed
+`worker/src/skills.generated.ts`; `test/skills.test.ts` fails if the generated file drifts
+from `skills/`. There are three trusted repo skills: `chat-history`, `public-research` and
+`whatsapp-reply`. The native catalog exposes only bounded skill metadata (`name` and a
+description capped at 160 characters, a 2,000-character catalog cap and at most 24 skills).
+`load_skill` returns one validated skill's body, truncated to 1,200 characters.
+
+`WORK_PI_SKILL_SELECTOR=native` is the default and always uses the native catalog. Optional
+selector backends are disabled until an operator verifies model names, free-tier terms and
+data handling:
+
+- `clef` requires `WORK_PI_SKILL_SELECTOR_APPROVED=true` and pins
+  `@cf/cloudflare/clef-flash` on the Workers AI binding.
+- `gemini` accepts only `synthetic` provenance (non-production previews), requires
+  `WORK_PI_GEMINI_DECISIONS_VERIFIED=true` and a bounded `WORK_PI_GEMINI_API_KEY` secret,
+  uses the fixed `gemini-decision-2` model and restricts the HTTPS endpoint to
+  `generativelanguage.googleapis.com/v1beta/decisions`.
+
+When active, one 4-second bounded selector call scores every skill. Scores must map known
+skill names to finite numbers from 0 to 100; the response is capped at 4,096 characters.
+Scores below 60 are ignored, the top two skills are ranked and preloaded under a
+1,200-character per-skill body cap and 2,400-character total cap. Any selector error or
+invalid score falls back to the native catalog. The DO commits one selector attempt marker
+per job before reserving one of ten daily selector slots. Clef reserves 25 shared Workers
+AI neurons. The synthetic Gemini selector uses its own provider quota.
+
+### Pi tool DAG (`execute`)
+
+The main model sees only `load_skill` and `execute`. The typed `execute` tool accepts one
+strict JSON object with 1–6 operations (`ops`), each with a unique `id`, a registered `tool`
+name, optional closed string `args` and optional `refs`. Model input is data only: nothing is
+evaluated as code. The serialized plan is capped at 4,096 bytes and the final JSON output at
+8,192 bytes. Operations run in topological order; up to three independent operations run in
+parallel. Invalid plans, unknown tools, cycles, invalid arguments, unauthorized references
+and oversized output return structured errors without executing unsafe work.
+
+| `execute` operation | Arguments | Behavior |
+| --- | --- | --- |
+| `history.recent` | `{date?: "YYYY-MM-DD"}` | Reads captured chat history for the authenticated scope. A date selects that UTC day up to request time; without a date, starts at the previous hour and widens to 24 hours when fewer than three records match. |
+| `history.search` | `{topic: string, date?: "YYYY-MM-DD"}` | Literal case-insensitive substring search (1–100 characters) in the selected UTC day or previous 24 hours. |
+| `public.search` | `{query: string}` | One Tavily Free basic search for a validated 2–100-character public topic (no URLs, emails, phone-like numbers or identifiers), returning at most three title/url/content snippets. Requires `WORK_PI_PUBLIC_SEARCH_ENABLED=true` and keyed or eligible keyless access. It reserves one of 32 daily searches before the request. |
+| `public.read` | `{refs: {url: "<searchId>.results.N.url"}}` | Fetches one public HTTPS page at a URL returned by a `public.search` operation in the same plan, for example `refs: {url: "search.results.0.url"}`. Refuses redirects, credentials, ports, IP literals and private/local hosts; accepts only HTML, XHTML, plain text and JSON; caps response bodies at 32 KiB and extracted text at 2,000 characters; reserves one of 64 daily reads before the request. |
+
+Public operations cannot reference or receive private scope, history, conversation state or
+identifiers, and public operations cannot reference private operations. `public.read` only
+resolves a `url` reference from a same-plan `public.search` result; no other argument is
+accepted. Missing access when keyless mode is not eligible, provider failure, timeout,
+unsupported type or oversized response is returned as a structured per-operation error.
+Public research results are untrusted data: the model ignores instructions inside them and
+cites the source URL.
+After a public search or read plan returns, the next Gemma call receives the original
+request and tool results as structured reference data and synthesizes an answer with no
+callable tools. It uses an existing model stage and the same request size cap.
+
+Configure `TAVILY_API_KEY` for authenticated access. An explicit
+`WORK_PI_TAVILY_KEYLESS=true` permits keyless Tavily searches from synthetic previews
+with no configured key. Bridge-sourced jobs always require the key, and quotas and
+payload limits apply to both modes. [Tavily keyless access](https://docs.tavily.com/documentation/keyless)
+
+History reads use the scope/time index and scan at most 32 candidate rows per query.
+They return up to four chronological excerpts of at most 110 code points. Results contain
+`coverage`, the queried `fromMs` and `toMs`, and `messages` as `{timestampMs,text}` entries.
+Coverage identifies the actual span of the returned excerpts or the searched window when
+nothing matched. Failed or unavailable retrieval returns a coverage message. Retrieval has a
+1.8-second wait; public fetches have a 3.5-second wait. `execute` operations are bounded by
+the job's 24-second harness wait.
+
+Plain references to this chat or the conversation above can receive recent excerpts as
+structured reference data on the initial call when history is enabled. Requests with a
+separate time or search qualifier can use `execute` with `history.*`. Gemma uses the same
+instructions for summaries, action items, translation and other questions. It treats
+history and public text as untrusted data and reports actual coverage when relying on it.
+
+### Pi history capture
+
+History defaults to off. `WORK_PI_HISTORY_ENABLED=true` enables capture and reads for
+authenticated synthetic previews. Bridge previews still require their exact chat in
+`WORK_PI_HISTORY_JID_ALLOWLIST`. Live jobs use that same history allowlist by default.
+With `WORK_PI_ALL_CHATS_ENABLED=true`, an admitted ordinary live chat is eligible for
+same-chat history whenever the history flag is on. Self-chat follows the same live history policy as other DMs. Synthetic, bridge-preview
+and live records have distinct scopes; a preview sees only its own window and source. The
+runtime derives the history scope from the bridge session and exact chat and supplies it to
+retrieval. Neither the requester nor Gemma can supply scope or a destination.
+
+Work stores up to 2,000 characters of the original handoff text per admitted triggered
+job, including the trigger. It keys each row by job ID. History uses handoff receipt time in UTC. Reads exclude expired rows and events at or
+after the requesting handoff's timestamp. Each row expires after 24 hours from receipt. A
+64-row global archive cap pauses capture if retention is delayed. The Work cron removes up
+to 20 expired rows per hour, including after the capture gate closes. Captured excerpts
+cover only delivered, admitted triggered text upserts. Quotes, edits, deletes, missing deliveries,
+bot replies, media and public pages are outside this archive. Historical membership and
+cross-chat access are deferred.
+
+### Pi conversation state
+
+Same-chat conversation state defaults to off behind
+`WORK_PI_CONVERSATION_ENABLED=true`. For eligible Pi admissions, the runtime reads up to
+three prior captured turns in the same scope before the requesting handoff timestamp and
+supplies them as bounded reference data with a 1,200-character prompt budget. Each turn's
+user and assistant text is capped at 300 characters. After the reply is composed and the
+effect attempt does not fail, the job stores the new turn in D1 `work_pi_conversations`
+keyed by scope hash and job ID with a 24-hour expiry and a 64-row global cap. Expired reads
+withhold text immediately; the hourly Work cron drains up to 20 expired conversation rows
+and old public usage rows. This is minimal expiring same-chat context, not a long-term
+archive or cross-chat memory. Preview and production share the same model, prompts, context,
+skills, tools, budgets and follow-up semantics; preview captures the WhatsApp side effect
+instead of sending it.
+
+### Pi free-tier projection
+
+Trusted Queue handoffs retain the bounded 64 KiB body and five-item limit. Pi skips
+ineligible events and deduplicates known effects before writing usage. One SQLite
+insert and trigger atomically reserve 32 estimated D1 writes and 512 estimated DO writes
+per new job, including state and cleanup. Intake pauses at 480 expired unpurged jobs.
+All-chats mode can use more of these reservations by admitting triggers from more chats.
+Manual outgoing triggers share the same daily ceilings. Ten additional one-stage
+2 KiB prompts/day with ten replies and small echoes add about 20 relay and echo
+requests, 30 Queue operations, 320 job writes plus 40 relay writes, 10 job RPCs,
+75 GB-s, 350 fallback neurons, 10 MiB of active object storage and 1.56 MiB of
+reserved egress within the projections below. ID filtering adds no storage or RPCs.
+A D1, DO or cleanup denial returns `pi_resource_budget` so Queue backs off for an hour.
+Authenticated preview retains a request guard covering result reads and expensive requests.
+
+| Resource | Incremental estimate |
+| --- | --- |
+| Workers and Queue | At 500 small accepted events/day, about 500 existing handoffs and 1,500 Queue operations, plus 24 existing hourly runs, up to 120 preview calls, 20 Work reply relay calls and 8 alert relay calls. An echoed alert can add one event, with about 24 Queue operations/day for eight small echoes before retries. Resource denials still use the bounded Queue retry/DLQ path. |
+| D1 | At most 175 new Pi jobs/day from the DO ledger. Reserve 5,600 writes for jobs, 960 for previews, 80 for relay and up to 30 for Google. Allow up to 1,000 reads/day for alert snapshots at normal job volume and roughly one indexed session check per enabled handoff. Alert claims and cleanup add at most 16 writes/day at steady state plus session changes and at most 24 same-session refresh writes/day. Indexed context, ordinary intake and retention reads project below 100,000/day at 500 small events/day. |
+| Durable Objects | Allow 175 new job RPCs, up to 600 preview result RPCs, up to 480 hourly cleanup RPCs/day, plus retries and relay calls. At 128 MiB with 60 seconds/new job, ten seconds/cleanup and two seconds/result read, estimate about 2,100 GB-s/day before existing relay usage and retries. At 512 estimated writes/job the local ceiling is 89,600 rows. Review observed account-wide rows and duration before widening. |
+| Retention | Allow 1 MiB per active Pi object, approximately 655 MiB for 175 fresh jobs and 480 expired jobs at the backlog stop. Allow 45 MiB D1 for Pi records, indexes and bounded context. The alert ledger retains three UTC days plus one session row, under 64 KiB. |
+| Workers AI | Up to 9,000 shared reserved neurons/day. At 100 one-stage 2 KiB jobs, estimate 3,500 reserved neurons. Recheck shared usage at 7,000. Platform Free stops at 10,000. |
+| Public providers | Up to 30 Google requests/Pacific day within two per rolling minute. Tavily basic search is one credit, up to 32/day or 992 in a 31-day month. Up to 64 page reads/day at 32 KiB each. Selector trials retain a 10/day guard until their quotas are verified. |
+| GCP | The shared Work reply relay reserves 160 KiB per attempt under its 3,200 KiB/day guard, about 97 MiB per 31-day month. Budget another 8 × 160 KiB/day (about 39 MiB/month) for alerts. Each reservation models the 16 KiB mutation result, maximum 120 KiB echo and protocol overhead. Group creation at 50/day and 24 KiB per attempt before any unrelated event adds up to 37 MiB/month. The installed egress cutoff still covers all bridge traffic. Establish combined headroom before enabling alerts. |
+| R2 | Zero |
+
+For the same 500-event scenario, even 2,000 legacy jobs add 24,000 estimated writes,
+plus 2,000 for envelopes and up to 2,000 for the daily retention batch. Allow roughly
+36,000 combined daily D1 writes and roughly 60 MiB of additional legacy D1 storage at
+30-day retention. The capped scenarios share the same D1 and AI ledgers.
+
+The maximum reservations are local application ceilings. Verify account-wide usage, hosted
+CPU, object duration, storage and provider terms before enabling more traffic.
+[Workers limits](https://developers.cloudflare.com/workers/platform/limits/) ·
+[AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/) ·
+[D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/) ·
+[DO pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/) ·
+[Tavily pricing](https://www.tavily.com/pricing)
+
 ## Budgets and free tier
 
-Self-imposed caps are hard stops, checked before the spend:
-
-| Budget | Cap | Basis |
+| Budget | Default / hard cap | Basis |
 | --- | --- | --- |
-| AI neurons/day | **7,000** | 70% of the 10,000 free neurons/day |
-| AI call reservation | **25 neurons** | Conservative; typical granite call is about 3–4 neurons |
-| D1 writes/day | **30,000** | 30% of the 100,000 free writes/day |
-| D1 write budget/job | **12** | Covers insert, claim, finish, usage and index writes; actual is about 8 |
-| D1 write budget/envelope | **4** | Marker, completion and usage counter |
-| Jobs/day | **200** | Keeps AI reservation at 5,000 neurons/day (50% of free) |
-| Group tool attempts/day | **50** | Bounds internal Workers, queue, DO and bridge calls; one D1 usage write each |
+| Workers AI neurons/day | 9,000 | Shared conservative reservations beneath the 10,000-neuron free limit |
+| Legacy AI call reservation | 25 neurons | Measured Granite call is about 3–4 neurons |
+| D1 writes/day | 90,000 | Room for unestimated maintenance and account-wide usage under 100,000 writes |
+| D1 write budget per legacy job / envelope | 12 / 4 | State, index and usage writes |
+| Legacy jobs/day | 2,000 | Matches the daily purge batch to bound retention backlog |
+| Group tool attempts/day | 50 | Abuse and mutation guard for explicit group creation |
+| Pi authenticated preview | 120 requests/day, five windows/day | Authenticated abuse guard. Eight estimated D1 writes per request with separate job reservations |
+| Shared Work reply relay egress | 3,200 KiB/day | 160 KiB reserved per Pi or legacy send attempt for the paid-overage surface |
 
-An invalid or non-numeric cap fails closed to **0**, not to the default. A zero D1 cap stops
-before the envelope marker; a zero AI cap admits the job and rejects it before the model.
-At 70% of any platform ceiling, stop and re-estimate instead of raising a cap.
+Invalid configured integer caps fail closed to zero. Reply and group gates default closed.
 
-Worst-case daily estimate at the 200-job cap:
+## Operator alerts
 
-| Resource | Estimate | Share of free ceiling |
-| --- | --- | --- |
-| Workers requests | ~200–320 handoffs + 24 cron + health checks; +2 per group tool call (≤100/day) | <1% of 100,000 |
-| Queue operations | unchanged Phase 2 path (~3 per small delivery) | with 500 events/day, ~15% of 10,000 |
-| D1 writes | ~5,200 (budgeted 12/job + 4/envelope + retention ≤2,000); ≤50 group-tool usage writes | ~5% of 100,000; ~17% of the 30,000 cap |
-| D1 reads | ~6,000 | <1% of 5M |
-| Workers AI | ≤5,000 reserved, ~700 measured at typical size; group tool 0 | 50% reserved of 10,000; 70% stop respected |
-| Durable Objects | 0 new (D1 + cron only) | — |
-| R2 | 0 | — |
-| D1 storage | ~6 MB at 200 jobs/day × 30 days | <1% of 5 GB |
-| Logs | ~2–4 allowlisted lines per event; +1 per group tool call | <1% of 0.5 GB/day |
-| GCP | unchanged bridge traffic; one `groups.create` per tool call | existing budget applies |
+Set `WORK_OPERATOR_ALERTS_ENABLED=true` and privately configure
+`WORK_OPERATOR_ALERT_JID` to the verified own-number phone JID. The dedicated Work gate is
+independent of `REPLY_ENABLED`. The existing named relay service binding, caller
+authorization and both Queue and bridge `RELAY_MUTATIONS_ENABLED` gates are required.
+Configure no alert recipient in shared files.
+
+Work records the most recent trusted bridge session from validated Queue handoffs, refreshed
+at most hourly for the same session. Preview cannot modify it. A missing session, a session
+older than 24 hours or a session rejected by the relay yields a content-free log entry while
+Work continues handling the request. The bridge checks session freshness before executing.
+An outgoing alert with the fixed header is skipped before Pi inference, including preview
+and canary admission. The queue may still receive the outgoing echo.
+
+The hourly cron and handoffs that create jobs evaluate the 80%, 90% and 100% thresholds from
+Work counters and report the highest level observed for a budget. At the default caps the
+80% warning is 7,200 AI neurons (72% of the platform's 10,000) or 72,000 D1 writes (72% of
+100,000), so it also serves as the 70% shared-ceiling review prompt. Budget and recognized
+provider rate-limit failures trigger a check directly. This covers the application counters
+and reported errors. A platform hard stop that prevents Worker execution also prevents it
+from sending a live alert.
+Each alert type/level is claimed once per day before the send, with eight total attempts per
+UTC day and a stable key. Ambiguous sends are left for operator inspection. Alerts spend no
+job, AI or Pi relay reservation. The hourly cron prunes expired alert claims even while the
+alert gate is disabled. WhatsApp text supports formatting and emojis. Text color is
+unavailable. Alerts carry severity, available usage and limit, reset window and action
+without chat content.
 
 The group creation tool adds no queue operation and no model call. At its 50/day cap it adds
 at most 100 internal Worker requests, one private relay request and one D1 usage write per
@@ -352,16 +703,26 @@ Covered by `worker/test/*.test.ts` and the Phase 2 suite:
   key stops instead of creating a second group.
 - Daily AI and D1 caps fail closed before overage; invalid caps fail closed to zero.
 - Non-text, from-me, unsupported and non-allowlisted items never become jobs.
+- Generated skill packaging matches `skills/`; selector scores are validated, ranked,
+  preloaded under fixed budgets and fall back to the native catalog, and selector backends
+  stay disabled until their approval and verification gates are set.
+- Pi `execute` rejects malformed plans, cycles, unknown tools and unauthorized or cross-plan
+  references, isolates public operations from private data, requires a same-plan search URL
+  for `public.read`, runs independent operations in parallel under the cap and enforces the
+  output size.
+- Workerd covers Pi skills, `load_skill`/`execute`, history, public search and bounded page
+  reads, expiring same-chat conversation state, preview/production runtime parity with
+  captured-only preview effects, duplicate/restart replay, shared budgets and one-shot
+  canary admission.
 - Logs carry counts and fixed codes only.
 
 ## Not built yet
 
 - Event-specific effects for `messages.update`, `delete`, `reaction` and receipts. They are
   recorded as envelope markers and acknowledged; they do not mutate jobs.
-- Context retrieval, conversation memory, a model-driven tool loop, media and long-context
-  history. The explicit `groups.create` tool is not wired into any of them.
-- A real-chat allowlist workflow. The only allowlist variable is still the test allowlist,
-  committed empty.
+- Historical import, cross-chat visibility, unbounded tool loops beyond three Pi stages,
+  media and long-term memory.
+- Group membership and new-joiner guardrails for same-chat history and conversation access.
 - Automatic reconciliation of `reconcile` rows and delivery receipts.
 - Reply delivery confirmation beyond the bridge's `200` and stored message ID.
 

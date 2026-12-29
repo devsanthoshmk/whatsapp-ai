@@ -138,3 +138,12 @@ test('only a fixed code from the work Worker may reach a log line', async () => 
   }), { status: 503 })).fetcher)!
   assert.equal((await known.handoff(envelopeValue)).code, 'daily_cap')
 })
+
+test('a Pi resource rejection preserves the reason and backs off for an hour', async () => {
+  const client = createWorkClient(fetcher(() => Response.json({
+    accepted: false, code: 'pi_resource_budget',
+  }, { status: 429 })).fetcher)!
+  assert.deepEqual(await client.handoff(envelopeValue), {
+    ok: false, status: 429, code: 'pi_resource_budget', jobs: 0, retryAfterSeconds: 3600,
+  })
+})

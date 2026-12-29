@@ -1,9 +1,10 @@
 export const DEFAULT_MODEL = '@cf/ibm-granite/granite-4.0-h-micro'
 
-/** Hard self-caps. 7,000 is 70% of the 10,000 free neurons/day; 30,000 is 30% of D1 writes. */
-export const HARD_AI_NEURONS_PER_DAY = 7000
-export const HARD_D1_WRITES_PER_DAY = 30000
-export const HARD_JOBS_PER_DAY = 200
+/** Leave account-wide room for other callers and unestimated maintenance. */
+export const HARD_AI_NEURONS_PER_DAY = 9_000
+export const HARD_D1_WRITES_PER_DAY = 90_000
+/** Match the legacy retention batch size to bound the steady-state delete backlog. */
+export const HARD_JOBS_PER_DAY = 2_000
 /**
  * Every private `groups.create` attempt costs one internal Worker request, one queue Worker
  * request, one DO request and one bridge call, so bound it well below any shared ceiling.
@@ -81,6 +82,14 @@ export function parseAllowlist(value: string | undefined, maxEntries = 20): Read
     allowed.add(entry)
   }
   return allowed
+}
+
+export function isOrdinaryPiChat(jid: string): boolean {
+  return /^(?:\d{1,24}(?::\d{1,5})?@(?:s\.whatsapp\.net|lid)|\d{1,24}(?:-\d{1,24})?@g\.us)$/.test(jid)
+}
+
+export function piChatAllowed(jid: string, exact: ReadonlySet<string>, allChats: string | undefined): boolean {
+  return allChats === 'true' ? isOrdinaryPiChat(jid) : exact.has(jid)
 }
 
 export function readConfig(env: {

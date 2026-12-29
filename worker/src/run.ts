@@ -28,6 +28,7 @@ export interface RunDeps {
   now(): number
   newId(): string
   sleep(ms: number): Promise<void>
+  reportBudget?(reason: 'Workers AI budget' | 'Workers AI rate limit' | 'Legacy admission'): Promise<void>
 }
 
 export interface HandoffSummary {
@@ -131,6 +132,7 @@ export async function processEnvelope(
       deps.logger.warn('work_envelope_skipped', {
         code: 'daily_d1_cap', items: envelope.itemCount,
       })
+      await deps.reportBudget?.('Legacy admission')
       return cappedSummary(envelope, 'daily_d1_cap')
     }
   }
@@ -262,6 +264,7 @@ export async function processEnvelope(
     })
   }
 
+  if (capped) await deps.reportBudget?.('Legacy admission')
   const code = pending ? 'work_incomplete' : capped ? 'daily_cap' : undefined
   return {
     accepted: !pending,
@@ -397,11 +400,12 @@ async function runJob(
   const reserved = await reserveAiCall(db, day, now, {
     reservation: AI_NEURON_RESERVATION,
     neuronsPerDay: deps.config.aiNeuronsPerDay,
-    maxCalls: Math.max(0, Math.floor(deps.config.aiNeuronsPerDay / AI_NEURON_RESERVATION)),
+    maxCalls: deps.config.aiNeuronsPerDay,
     d1WritesPerDay: deps.config.d1WritesPerDay,
   })
   if (!reserved) {
     await markJobRejected(db, row.id, runToken, 'daily_ai_cap', now, day)
+    await deps.reportBudget?.('Workers AI budget')
     deps.logger.warn('job_rejected', { state: 'rejected', code: 'daily_ai_cap' })
     return
   }
@@ -415,6 +419,7 @@ async function runJob(
     })
   } catch (error) {
     const code = error instanceof AiCallError ? error.code : 'ai_failed'
+    if (code === 'ai_rate_limit') await deps.reportBudget?.('Workers AI rate limit')
     await markJobFailed(db, row.id, runToken, code, deps.now())
     deps.logger.warn('job_failed', { state: 'failed', code })
     return

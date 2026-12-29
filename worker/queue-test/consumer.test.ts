@@ -264,6 +264,38 @@ test('a failed chunk does not strand the remaining chunks', async () => {
   }])
 })
 
+test('the logged failure follows the longest resource retry delay across chunks', async () => {
+  const raw = encode(envelope('messages.upsert', {
+    type: 'notify',
+    messages: Array.from({ length: 6 }, (_, index) => ({
+      key: { remoteJid: 'a@s.whatsapp.net', fromMe: false, id: 'delay-' + index },
+    })),
+  }))
+  const receipts = memoryReceipts()
+  const work: WorkHandoff = {
+    async handoff(input) {
+      return input.items.length === 5
+        ? {
+            ok: false, status: 200, code: 'work_incomplete', jobs: 0,
+            retryAfterSeconds: 30,
+          }
+        : {
+            ok: false, status: 429, code: 'pi_resource_budget', jobs: 0,
+            retryAfterSeconds: 3600,
+          }
+    },
+  }
+  const { message, dispositions, delays } = queueMessage(raw, 1)
+  const { logger, lines } = capturingLogger()
+  await consumeMessages([message], receipts, work, logger)
+
+  assert.deepEqual(dispositions, ['retry'])
+  assert.deepEqual(delays, [3600])
+  assert.deepEqual(lines.map(line => ({ at: line.at, ...line.fields })), [{
+    at: 'work_handoff_failed', status: 429, code: 'pi_resource_budget', attempt: 1,
+  }])
+})
+
 test('a duplicate receipt still hands off, so a crash after the receipt recovers', async () => {
   const raw = validBody('upsert')
   const receipts = memoryReceipts()

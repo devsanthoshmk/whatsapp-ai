@@ -4,274 +4,131 @@
 **Source of truth:** this page. Phase contracts are in [`bridge.md`](bridge.md),
 [`queue.md`](queue.md) and [`worker.md`](worker.md).
 
-**Last verified:** checkout checks 2026-12-16; live evidence through 2026-12-14.
+**Last verified:** 2026-12-29 UTC for the bridge and Work rollout.
+
+## Manual outgoing triggers deployed 2026-12-29 UTC
+
+The bridge now assigns reserved text IDs. Pi accepts manual outgoing triggers in
+eligible chats, including self-chat. The staged bridge passed a simulated send on
+the VM. The bridge reconnected to the same session and the Queue backlog was zero
+before Work rolled out to 100%. Work bindings matched the previous version.
+No real phone trigger was verified during this rollout. For rollback, restore Work
+`ff34ff23-d0af-4a61-810e-b017febd1fcd` before restoring the bridge backup
+`dist/src/operations.pre-manual-20261229` as `dist/src/operations.js` and restarting.
 
 ## Headline
 
-The new bridge is **linked and `open`** on the VM and is now the only WhatsApp socket; the old
-service is disabled. The queue Worker serves the signed `/events` ingress, a session-bound
-read-only WebSocket relay and an internal Phase 3 handoff. The first Phase 3 slice
-(`chat-assist-work`) is deployed in shadow mode: it creates durable D1 jobs, makes one pinned
-Workers AI call, stores the reply and stops at `ready` because both reply gates are off. A
-gated, tools-only `groups.create` route is built in the checkout but not deployed and not
-wired to any caller. No live incoming WhatsApp event has been observed on this path.
+Chat Assist is live for triggered `@AI` / `@assist` messages across all eligible ordinary
+WhatsApp DMs and groups. The bridge is linked and `open`, the Queue relay and Work reply
+gates are enabled, and `chat-assist-work` is serving the all-chats build with Google Gemma
+primary routing, Workers AI fallback, history, conversation state, keyed Tavily public
+search and operator alerts enabled. Group creation remains gated off.
 
-**Checkout checks (2026-12-16):** `sh scripts/check.sh` passed all strict type checks
-and 166 tests (bridge 14, work 81, queue 71).
+**Checkout checks (2026-12-26):** `sh scripts/check.sh` passed all strict type checks and
+198 tests (bridge 14, Work 111, Queue 73); `git diff --check` passed and the Work deploy
+bundle builds locally. Migrations `0001`–`0014` are applied; the all-chats and raw
+model-markup changes add no migration.
 
-## Production path today
+## Live resource state
+
+| Resource | Name | Current state |
+| --- | --- | --- |
+| GCP VM | `whatsapp-baileys-vm`, `us-central1-a` | RUNNING; `chat-assist-bridge.service` active, linked, state `open`; `link.connected: true`; `RELAY_MUTATIONS_ENABLED=true`. Old `whatsapp-baileys.service` disabled/inactive. |
+| Cloudflare Worker | `whatsapp-ai-worker` | Deployed legacy engine; idle rollback only. |
+| Cloudflare Worker | `chat-assist-event-queue` | Active version `62f62325-3ee2-4885-b0de-114a6ccc6fa8` (same script etag as prior `3fe8fc52-ba01-4efd-adfd-d47ae2bdcee7`); `RELAY_MUTATIONS_ENABLED=true`. Private named `WorkRelayEntrypoint`; public `/work` remains `404`. |
+| Cloudflare Worker | `chat-assist-work` | Active version `9479f925-2de5-4537-ab0d-815a3c1b6a74`; no public routes, `workers_dev=false`, `preview_urls=false`. |
+| Queue | `chat-assist-whatsapp-events` | 24 h retention, batch 5, 3 retries; dead-letter `chat-assist-whatsapp-events-dlq` has no consumer. |
+| D1 | `whatsapp-ai-db` | Migrations `0001`–`0014` applied. Work holds bounded Pi jobs, previews, history, conversation state, public usage, Google usage and alert ledgers. |
+| Durable Objects | `QueueReceipts`, `BridgeLink`, `PiWorkJob` | Receipts only; hibernating single-bridge relay; SQLite per-job Pi state. |
+| Cron | `chat-assist-work` | Hourly bounded retention purge and stored-reply recovery; no model calls. |
+
+### Active Work bindings and gates
+
+- Secrets present by name only: `RELAY_CALLER_KEY`, `TAVILY_API_KEY`,
+  `WORK_OPERATOR_ALERT_JID`, `WORK_PI_GOOGLE_GEMMA_API_KEY`, `WORK_PI_PREVIEW_TOKEN`.
+- `WORK_PI_ENABLED=true`, `WORK_PI_ALL_CHATS_ENABLED=true`, `WORK_PI_JID_ALLOWLIST=""`,
+  `WORK_PI_LIVE_CANARY=""`, `WORK_PI_HISTORY_ENABLED=true`,
+  `WORK_PI_HISTORY_JID_ALLOWLIST=""`, `WORK_PI_CONVERSATION_ENABLED=true`,
+  `WORK_PI_PUBLIC_SEARCH_ENABLED=true`, `WORK_PI_GOOGLE_GEMMA_ENABLED=true`,
+  `REPLY_ENABLED=true`.
+- `GROUP_TOOL_ENABLED=false`, `WORK_OPERATOR_ALERTS_ENABLED=true`,
+  `WORK_PI_SKILL_SELECTOR=native`, `WORK_PI_SKILL_SELECTOR_APPROVED=false`,
+  `WORK_PI_GEMINI_DECISIONS_VERIFIED=false`, `WORK_PI_TAVILY_KEYLESS=false`.
+- Budget defaults: `MAX_AI_NEURONS_PER_DAY=9000`, `MAX_D1_WRITES_PER_DAY=90000`,
+  `MAX_JOBS_PER_DAY=2000`, `MAX_GROUP_TOOLS_PER_DAY=50`.
+
+## Production path
 
 ```text
 WhatsApp
   ↕
-VM: chat-assist-bridge.service (active, linked, state open)
-  → outbound WSS /link → BridgeLink relay
-  → GET /link/v1/status and read-only operations through the relay
-  → signed POST /events (messages.upsert subscribed)
-
-VM: whatsapp-baileys.service (installed, disabled, inactive; rollback only)
-  → POST /bridge/v2/archive (legacy path, not used)
+VM: chat-assist-bridge.service (active, linked, open; sole socket)
+  → signed POST /events (messages.upsert subscribed, notify only)
+  → outbound WSS /link relay for read-only operations and gated mutations
 
 chat-assist-event-queue
-  ├─ /events → queue → receipt Durable Object
-  │            → WORK service binding → chat-assist-work → D1 + Workers AI → ready
-  ├─ /link/v1/* → read-only relay
-  ├─ named WorkRelayEntrypoint → private mutation route (service binding only, gate false)
-  └─ /bridge/v2/archive → whatsapp-ai-worker (legacy shadow)
+  ├─ /events → Queue → receipt DO → WORK binding → chat-assist-work → D1 + models
+  ├─ /link and read-only relay operations
+  ├─ named WorkRelayEntrypoint (service-binding only; mutations enabled)
+  └─ /bridge/v2/archive → whatsapp-ai-worker (legacy rollback shadow)
 
-chat-assist-work (deployed; group tool checkout only)
-  └─ POST /v1/tools/groups.create → named WorkRelayEntrypoint
-       (GROUP_TOOL_ENABLED false; no caller binding)
+chat-assist-work
+  ├─ all admitted ordinary DM and group triggers → Pi durable job → reply via relay
+  └─ POST /v1/tools/groups.create → GROUP_TOOL_ENABLED=false (no caller)
 ```
 
-The new bridge is the only socket. `messages.upsert` is subscribed, but delivery remains best
-effort and the `notify` filter can skip or coalesce events, so no incoming event is guaranteed
-to arrive; none has been observed since linking.
+All-chats admission accepts ordinary `@s.whatsapp.net` DMs, ordinary `@lid` DMs (preferring
+the trusted phone alias where supplied) and `@g.us` groups, while rejecting status,
+broadcast, newsletter, hosted and malformed JIDs. Exact allowlists remain fail-closed when
+all-chats is disabled. Replies, group creation, budget caps and preview/canary restrictions
+remain independently gated. Delivery through WhatsApp remains best effort: the queue retries
+only after acceptance.
 
-## What exists
+## Verification on 2026-12-26 UTC
 
-On 2026-12-14, queue version `415048a6-e9d8-481c-bba4-bdd2de9d83bc` was verified
-serving 100% of traffic. Its deployed code accepts empty optional message-key
-identity fields and normalizes them to `null` at handoff (`7a9be0f`). At 07:52 UTC,
-a signed synthetic `messages.update` with empty `participant` and `remoteJidAlt`
-fields returned `202`; its durable receipt recorded one item and one delivery.
-Phase 3 handoff and real WhatsApp inbound delivery were not verified by that check.
-Earlier synthetic shadow proof (below) still stands. The later phone-driven inbound
-attempt ended without sending a message, and the group-tool rollout did not complete.
-Treat an intermediate upload report as insufficient evidence of active traffic or applied
-migrations.
+- **Hosted preview:** an authenticated synthetic preview in the verified test DM reached a
+  `ready` job with captured reply `preview-google-ok-1226`. A replay of the same synthetic
+  message key returned `created:0, duplicates:1` with the same receipt and no extra model
+  call. Ordinary text and an empty `@AI` mention returned no job and no model call.
+- **History, conversation and research:** in the same preview window, two turns captured
+  history and conversation state and the follow-up returned the mocked code `cedar-1226`.
+  A web-search turn reserved one keyed Tavily search (`work_pi_public_usage.searchs=1`,
+  reads `0`, selectors `0`) and captured a cited Cloudflare Workers `100,000` requests/day
+  answer with its source URL.
+- **Google provider note:** during the 2026-12-26 previews, the Google Gemma endpoint
+  returned `503 UNAVAILABLE` (high demand) or timed out. Each attempt reserved one Google
+  ledger call and fell back within the same durable stage to Workers AI, which produced the
+  captured reply. Google primary success was previously observed on the 2026-12-21 build;
+  Google primary remains enabled with fallback verified.
+- **One-shot live canary:** with an exact self-chat allowlist, a matching fingerprint and
+  reply plus both relay gates open, one signed Queue `/events` canary job reached `replied`
+  (`pi_relay_bytes` reserved 163,840) with no second model call on retry. Temporary canary
+  values were then cleared.
+- **All-chats production proof:** with `WORK_PI_ALL_CHATS_ENABLED=true`, empty allowlists
+  and the production reply/relay gates enabled, one signed Queue `/events` incoming DM from
+  the verified test identity was admitted and reached `replied`. The bridge accepted the
+  outbound send. History and conversation capture both recorded the turn, and the same
+  fallback/relay budgets applied. No `GROUP_TOOL_ENABLED` or group creation was exercised.
+- **Ledger after verification (`work_daily_usage`, 2026-12-26 UTC):** 8 Workers AI calls,
+  396 estimated neurons, 314 estimated D1 writes, 9 preview requests, 327,680 reserved Pi
+  relay bytes, 3,584 estimated Pi DO rows, 0 group tools. `work_pi_google_usage` holds 3
+  calls for the Pacific day; all three fell back because the provider was unavailable.
+  Cloudflare account usage showed similar low single-digit percentages of free ceilings.
+- **Residual observation:** the two live-path proofs used signed `/events` envelopes, so a
+  fresh phone-originated WhatsApp inbound after the final all-chats enablement has not yet
+  been observed in this run. The bridge, Queue, Work and relay path is deployed and ready
+  for that message.
 
-### Phase 1 — bridge
+## Remaining gates and follow-ups
 
-- One Baileys 7.2.1 socket, Node 22, systemd unit, reconnect and auth persistence.
-- Encrypted SQLite for credentials, keys, subscriptions, recent messages and mutation
-  receipts.
-- 34-event catalog checked against the pinned Baileys map; per-event subscriptions and
-  operator allowlist.
-- Signed webhook batches: HMAC-SHA-256, 120 KiB cap, eight in flight, ten-second attempt,
-  best effort, no local outbox.
-- 149 typed operations with idempotency and session checks.
-- QR/phone-code pairing and relink.
-- Bounded media download through the bridge.
-- Outbound WSS relay with a read-only allowlist plus two gated mutations, hello-token admission,
-  four pending calls, a 20-second call timeout, a 300 KiB response cap and 1–30-second
-  reconnect backoff.
-- `sharp` installed on the VM; the three image operations are available.
-
-The checkout adds one bridge behavior: a known mutation blocked only by
-`RELAY_MUTATIONS_ENABLED` now returns `403 mutations_disabled` instead of
-`operation_not_allowed`. It is tested but not deployed.
-
-Live on the VM: `chat-assist-bridge.service` is enabled, active, linked and `open`;
-`link.connected: true`; RSS ~75 MiB, with no restarts. On 2026-12-13 the phone-code pairing succeeded on the
-first attempt, one self-chat (loopback) text send returned `200`, and the relay executed
-`account.privacy` with `200`. This is loopback evidence, not a remote-recipient send.
-`groups.list` without a slice returns `502 response_too_large` for this account; the operation
-now accepts `limit`/`offset`. After the relay update, the bridge reconnected on its own and the
-relay rejected missing and stale sessions (`428`/`409`). The old `whatsapp-baileys.service` is
-disabled and inactive.
-
-A real-account local test on 2026-12-12 covered incoming text, reply, edit, delete, reaction
-add/remove, a bio change and signed callbacks. Two callbacks dropped during initial
-connection and none during controlled tests. View-once download was not established.
-
-### Phase 2 — queue
-
-- Signed `/events` intake for five events: `messages.upsert` (`notify` only),
-  `messages.update`, `messages.delete`, `messages.reaction` and `message-receipt.update`.
-  Exact-byte HMAC, ±300 s clock window, header/body event-ID match and a 120 KiB streaming cap.
-- Strict envelope: unknown top-level keys fail with `400`; a recursive key scan rejects media
-  bytes, QR/pairing material, history dumps and credential material nested inside an accepted
-  event. `creds.update`, history, media-update, calls and every other event name are rejected.
-- Producer waits for queue acceptance before returning `202`.
-- Event-agnostic consumer: parses with the same validator, records `{id, digest, event, item
-  count}` in the receipt Durable Object, then hands a normalized envelope to the `WORK` service
-  binding and acknowledges only after Phase 3 durably created the job. A missing `WORK`
-  binding keeps the receipt-only behavior for rollback.
-- Handoff chunks are packed by five items and 60 KiB of encoded JSON per envelope, cap text at
-  2,000 characters and carry the full message key; a delivery is bounded to eight chunks / 40
-  items, and chunk IDs are deterministic so a retried delivery deduplicates.
-- Receipt table stores the event name and a redelivery counter, deduplicates by envelope ID and
-  retains the latest 1,000 rows. The schema change was applied additively to the live table;
-  the previous release's RPC shape still works for rollback.
-- Read-only public relay (`/link`) to the bridge with hello-token admission before socket
-  allocation and a caller session bound to every operation; plus a private mutation entrypoint
-  (`WorkRelayEntrypoint`) with a caller HMAC (`X-Work-Caller`) and a separate mutation gate.
-  The public fetch routes only `/link` and returns `404` for `/work`; a service binding with
-  `entrypoint = "WorkRelayEntrypoint"` is the only way in. Mutations stay off
-  (`RELAY_MUTATIONS_ENABLED=false`); `messages.text` and `groups.create` are allowlisted in
-  code but denied by the gate.
-- Structured, content-free JSON log lines for accepted, rejected, delivered, duplicate,
-  conflict, failed and retry-exhausted outcomes. Workers Logs is enabled with
-  `invocation_logs = false` on the free plan (0.5 GB/day hard stop).
-
-Live proof on 2026-12-13 against the queue Worker, with signed synthetic events:
-
-```text
-POST /events messages.upsert          202; receipt event=messages.upsert items=2
-POST /events messages.update          202; receipt event=messages.update items=1
-POST /events messages.delete (keys)   202; receipt event=messages.delete items=2
-POST /events messages.delete (all)    202; receipt event=messages.delete items=1
-POST /events messages.reaction        202; receipt event=messages.reaction items=1
-POST /events message-receipt.update   202; receipt event=message-receipt.update items=1
-exact duplicate envelope              202; same receipt, deliveries 1 -> 2, still one row
-invalid shape / unknown event         400 / 400
-nested history-sync notification      400
-bad signature / stale timestamp       401 / 401
-header-body mismatch                  400
-oversized body                        413
-previous-release receipt              200; event=messages.upsert items=1 deliveries=1
-GET /link/v1/status                   200, state open, link.connected true
-anonymous relay call                  401
-non-allowlisted operation             403
-operation without session             428
-operation with stale session          409
-operation with current session        200 (account.privacy)
-POST /work/v1/* on the workers.dev URL  404 (mutation surface is the named entrypoint)
-named WorkRelayEntrypoint               service-binding only; gate returns mutations_disabled
-```
-
-The prior hosted fault smoke (2026-12-13) covered auth, duplicate, transient
-`429/500/503/504/507`, persistent `400/507`, and interruption after a durable receipt but
-before acknowledgment. This release keeps that ack/retry/DLQ path; the new suite re-covers it
-locally and the live run proves the generalized intake and receipt schema against the deployed
-Queue and Durable Object.
-
-### Phase 3 — work
-
-- `worker/src` is a separately deployable Worker `chat-assist-work` with its own package,
-  tests, `wrangler.work.toml` and esbuild bundle (`worker/dist/work.js`). It has
-  `workers_dev = false` and no public route; the only ingress is the Phase 2 `WORK` service
-  binding.
-- Durable D1 admission in `work_envelopes` (marker `pending` → `complete`), `work_jobs` with a
-  unique `(session_id, effect_key)` where the effect key hashes the session and the full
-  WhatsApp message key, plus `work_daily_usage` and `work_meta`. Admission is resumable: a
-  redelivery continues a partial batch instead of duplicating jobs.
-- One bounded Workers AI call per job with `@cf/ibm-granite/granite-4.0-h-micro` pinned in
-  code, a 10-second timeout, 256 output tokens and no tool loop. Prompt text is not stored;
-  only character counts, token counts and estimated neurons.
-- Job states: `admitted` → `running` → `ready` → `replied`, with `failed`, `rejected` and
-  `reconcile` terminals. Two attempts per job, a 60-second claim lease and an hourly
-  `recoverJobs` pass that never calls AI; it finalizes an exhausted `ready` lease instead of
-  leaving it stranded. The same cron purges old jobs and markers in bounded batches and
-  charges the deletes to the D1 estimate.
-- Reply path is implemented but gated: `REPLY_ENABLED=false` is the deployed default, and the
-  Phase 2 relay mutation gate is separately false. When enabled, the runner calls private
-  `/work/v1/operations/messages.text` with `X-Bridge-Session-Id` and a stable
-  `Idempotency-Key`, maps `503/429` to bounded retries, and stops on `409 session_changed`,
-  `outcome_unknown` or `idempotency_conflict`.
-- Group creation is implemented as one explicit tool, not an AI tool loop. Internal
-  `POST /v1/tools/groups.create` validates subject (1–256), 1–32 unique participant user JIDs
-  and an optional history mode, then calls the queue's private `groups.create` entrypoint with
-  the caller's session and idempotency key. It requires a JSON content type, is gated by
-  `GROUP_TOOL_ENABLED=false` (independent of `REPLY_ENABLED`), and still needs both
-  `RELAY_MUTATIONS_ENABLED` gates. Each attempt reserves one row in `work_daily_usage` before
-  the relay under a hard `MAX_GROUP_TOOLS_PER_DAY=50` cap, so a spent cap returns
-  `429 daily_group_tool_cap`; no model is called. The route has no caller binding and is not
-  deployed. A mocked end-to-end test drives the real work route, queue entrypoint and bridge
-  `createLink` over a fake socket, with a mocked `groups.create`.
-- Caps: 7,000 AI neurons/day, 30,000 estimated D1 writes/day, 200 jobs/day, 50 group-tool
-  attempts/day. Caps fail closed
-  (`429`-equivalent rejection or a `ready` job without a model call) and never overage.
-- The old AI engine `whatsapp-ai-worker` is untouched and still deployed. `worker/wrangler.toml`
-  now points `main` at `legacy/whatsapp-ai-worker.ts`, so a plain `wrangler deploy` from
-  `worker/` refuses/fails safe instead of replacing the new app; `wrangler.work.toml` is the
-  deploy config for `chat-assist-work`.
-
-Live shadow proof on 2026-12-13 against the deployed `chat-assist-work` with both reply gates
-off, one signed synthetic `messages.upsert` `notify` event sent through the real `/events`
-route from the VM:
-
-```text
-POST /events                          202
-work_envelopes                        one row, admission_state=complete, jobs_created=1
-work_jobs                             one row, state=ready, attempts=1
-model                                 @cf/ibm-granite/granite-4.0-h-micro
-tokens / neurons                      75 in, 15 out, 1 used (25 reserved)
-reply_state                           disabled; 63-character reply stored
-reply_attempts / relay calls          0 / 0
-second envelope, same message key     202; 0 jobs, skipped=1, still one job
-daily usage                           +1 job, +1 AI call, +22 estimated D1 writes
-Workers Logs events                   work_handoff state=ready, job_ready, reply_disabled,
-                                      event_delivered; no content, IDs or JIDs
-POST /work on the public URL          404; the RELAY binding names WorkRelayEntrypoint
-```
-
-The first live attempt exposed a real bug: the Workers AI binding returned an OpenAI-style
-`choices` body while the runner only read `response`, so the job ended `failed` with
-`ai_failed`. The runner now accepts both shapes, a regression test covers the chat body, and
-the clean proof above was re-run after redeploying. The numbers shown are from the final run
-against the hardened bundles (failed-chunk continuation, `PURGE_LIMIT = 2,000`,
-`failed-job`/retention index); the duplicate envelope created no job and the earlier proof rows
-remain in D1.
-
-## Live resources
-
-| Resource | Name | State |
-| --- | --- | --- |
-| GCP VM | `whatsapp-baileys-vm`, `us-central1-a` | RUNNING; new bridge active and linked; old service disabled |
-| Cloudflare Worker | `whatsapp-ai-worker` | Deployed; old AI engine; idle; rollback |
-| Cloudflare Worker | `chat-assist-event-queue` | Deployed; `/events`, `/link`, named work mutation entrypoint, `/receipts`, legacy archive, receipt + handoff consumer |
-| Cloudflare Worker | `chat-assist-work` | Deployed (build before the group tool); no route, `workers_dev` off, `WORK` binding only; reply gates off. Checkout adds the tool cap and e2e test, not deployed |
-| Queue | `chat-assist-whatsapp-events` | 24 h retention, batch 5, 3 retries |
-| Dead-letter | `chat-assist-whatsapp-events-dlq` | No consumer |
-| D1 | `whatsapp-ai-db` | Migrations `0001`–`0006` live; `0007` (`group_tools` counter) pending deployment; chat archive disabled/purged; `work_*` tables hold the synthetic proofs |
-| Durable Object | `chat-assist-event-queue_QueueReceipts` | Receipts only |
-| Durable Object | `chat-assist-event-queue_BridgeLink` | Hibernating relay for one bridge socket |
-| Cron | `chat-assist-work` | Hourly bounded retention purge + stored-reply recovery |
-
-Resolve exact resource targets using your [machine setup](README.md#machine-setup).
-
-## Blockers
-
-1. **No live inbound event yet.** The bridge is linked and `messages.upsert` is subscribed,
-   but no incoming message has produced a signed `/events` delivery; the receipt table still
-   holds only synthetic test rows.
-2. **Mutations are gated off.** `REPLY_ENABLED=false`, `GROUP_TOOL_ENABLED=false` and
-   `RELAY_MUTATIONS_ENABLED=false` (queue and bridge), so a real event would produce a `ready`
-   job with a stored reply and no WhatsApp send, and no group can be created. Turning any on
-   is an explicit operator decision.
-3. **No durable context.** D1 stores one job row per message and no chat history; the prompt is
-   the single message text. Long-context answers and follow-ups are not possible yet.
-4. **No model-driven tools or media.** The work slice has one explicit `groups.create` route
-   with no caller and no AI integration; there is no tool loop, retrieval, web search or media
-   handling.
-5. **Lossy hop.** The bridge can drop events before the queue accepts them. Retries start
-   after acceptance.
-
-## Next steps
-
-1. With the mutation gates off, arrange one controlled incoming message from an authorized
-   sender. Confirm a queue receipt, completed handoff and a `ready` job with zero relay
-   attempts. If inbound testing is blocked, a signed synthetic `notify` event can verify
-   the currently serving queue-to-work path; it does not prove WhatsApp delivery.
-2. Review the mutation allowlist and idempotency path, then enable `RELAY_MUTATIONS_ENABLED`
-   and `REPLY_ENABLED` for one allowlisted recipient before widening.
-3. Before deploying the group tool, apply `0007_group_tool_usage.sql`, then deploy only with
-   an approved internal caller and review its input bounds, session handling, idempotency
-   replay and the `MAX_GROUP_TOOLS_PER_DAY` cap before enabling `GROUP_TOOL_ENABLED` and both
-   mutation gates.
-4. Add durable history/search and the second AI turn before expecting useful long-context
-   answers.
-5. Re-run the queue smoke test with the queue as the only path, then remove the legacy shadow
-   route and delete the old bridge's auth state.
+1. **One real phone message after rollout:** send a plain-text `@AI` or `@assist` message
+   from any allowed phone to confirm live WhatsApp inbound in the newly widened mode.
+2. **Group creation stays off:** `GROUP_TOOL_ENABLED=false` and no internal caller exists;
+   enabling it requires a separate explicit decision and the checks in
+   [deployment.md](deployment.md).
+3. **Optional skill selectors stay off:** only the native catalog is active; `clef` and
+   `gemini` remain disabled pending verification and approval.
+4. **Google provider availability:** monitor for recovery; fallback keeps replies working
+   within the Workers AI free-tier budget. Do not add paid capacity or overage.
+5. **Legacy rollback assets retained:** `whatsapp-ai-worker`, the old bridge service and
+   the legacy `/bridge/v2/archive` route remain installed but unused.

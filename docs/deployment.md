@@ -170,20 +170,28 @@ npm test
 
 Deploy:
 
-1. Apply only the pending additive migration. Do **not** rerun
+1. Apply only pending additive migrations. Do **not** rerun
    `0004_purge_chat_archive.sql`; it is destructive and already applied.
 
    ```sh
-   npx wrangler d1 migrations apply whatsapp-ai-db --remote
+   npx wrangler d1 migrations apply whatsapp-ai-db --remote -c wrangler.work.toml
    ```
 
    On the API path, list `d1_migrations`, then execute the unapplied
    `worker/migrations/0005_work_jobs.sql`, `0006_work_retention_index.sql` and
-   `0007_group_tool_usage.sql` statements as a batch and insert their rows into
+   `0007_group_tool_usage.sql`, `0008_work_pi.sql`, `0009_work_pi_history.sql`,
+   `0010_work_pi_context.sql`, `0011_work_pi_canary.sql`, `0012_work_pi_resources.sql`,
+   `0013_work_pi_google_gemma.sql` and `0014_work_pi_admission_alerts.sql` statements as a batch
+   and insert their rows into
    `d1_migrations`. The first creates `work_envelopes`, `work_jobs`, `work_daily_usage` and
    `work_meta` plus their indexes; the second adds the retention index on
    `work_jobs(created_at)`; the third adds the `group_tools` counter to `work_daily_usage`
-   with default `0`. All three are additive, and `0007` preserves existing counter values.
+   with default `0`. The fourth adds the Pi job and preview tables, and the fifth adds Pi
+   history and its indexes. The final five add Pi context, the unique live-canary claim index,
+   resource reservation columns, the Google usage ledger, the Pi admission trigger and operator
+   alert tables. Preserve the complete `CREATE TRIGGER … END` statement in the API batch.
+   Apply pending migrations before deploying the build with the
+   `PI_JOBS` binding, including deployments with the Pi gate closed.
 2. Set `WORK_TEST_JID_ALLOWLIST` to the intended chat JIDs for this deployment. The committed
    value is empty, which processes nothing. For the shadow proof, use one synthetic,
    non-dialable JID such as `000000000000000@s.whatsapp.net`; do not use a real contact.
@@ -237,6 +245,157 @@ and a current `X-Bridge-Session-Id` plus a fresh idempotency key per intended cr
 enable `GROUP_TOOL_ENABLED` while the tool has no caller or while replies are still being
 validated; the two paths share only the relay credentials and gates.
 
+### Pi opt-in
+
+Deploy the Work Worker with `WORK_PI_ENABLED=false`, `WORK_PI_ALL_CHATS_ENABLED=false`,
+empty `WORK_PI_JID_ALLOWLIST` and `WORK_PI_HISTORY_JID_ALLOWLIST`, and `WORK_PI_HISTORY_ENABLED`,
+`WORK_PI_CONVERSATION_ENABLED`, `WORK_PI_PUBLIC_SEARCH_ENABLED` and `REPLY_ENABLED` set to
+`false`. Keep `WORK_PI_SKILL_SELECTOR=native`. The Wrangler configuration registers the
+SQLite `PiWorkJob` class. Keep the existing Worker name and private ingress. Review account
+headroom and the [Pi budget](worker.md#pi-free-tier-projection) before a controlled
+enablement. For preview, provision the dedicated Work secret and retain the reply and relay
+mutation gates in their disabled state during validation. Use the
+[private preview API](worker.md#preview-api) through an authorized caller. Verify model
+usage, CPU and expiry before adding real chats to `WORK_PI_JID_ALLOWLIST`. Keep history,
+conversation state, public research and selector backends off until each is approved. For an
+authorized preview, use the gates in
+[Pi skills and read-only capabilities](worker.md#pi-skills). To enable public research,
+provision `TAVILY_API_KEY` as a Work secret only after confirming Tavily Free terms. For
+synthetic public research smoke tests only, `WORK_PI_TAVILY_KEYLESS=true` permits use of
+the free rate-limited keyless Search API when no key is configured. The Worker exposes
+no key to the model or logs. Optional skill selectors stay disabled:
+`clef` requires `WORK_PI_SKILL_SELECTOR_APPROVED=true`, and `gemini` requires synthetic-only
+provenance, `WORK_PI_GEMINI_DECISIONS_VERIFIED=true` and a bounded
+`WORK_PI_GEMINI_API_KEY` secret. Apply pending migrations through `0014` before deploying a
+build with the `PI_JOBS` binding.
+
+For manual outgoing triggers, deploy the bridge with reserved text IDs first.
+Verify its returned ID format and drain older unmarked echoes before updating Work.
+Roll back Work first if reverting the bridge. A mixed deployment with older bridge
+code and newer Work can admit a reply containing a trigger.
+
+Start with a [one-shot canary](#hosted-pi-preview) or a rollout limited to exact
+allowlist entries, with all-chats mode off. Treat `WORK_PI_ALL_CHATS_ENABLED=true`
+as a separate medium-risk production gate. Confirm approval for incoming and manual outgoing triggers from all
+eligible DMs and groups and check observed traffic and account-wide headroom
+against the [Pi free-tier projection](worker.md#pi-free-tier-projection). Clear
+the canary for normal live traffic. Enable `REPLY_ENABLED` and both relay
+mutation gates only for the approved send window. Enable `WORK_PI_HISTORY_ENABLED`,
+`WORK_PI_CONVERSATION_ENABLED` and `WORK_PI_PUBLIC_SEARCH_ENABLED` only with their
+respective approvals. History then applies to all admitted ordinary live chats.
+Google Gemma has its own [privacy and quota checks](#google-gemma-for-triggered-prompts).
+
+For rollback, close Work reply and both relay mutation gates, clear the canary
+and live and history allowlists, and set `WORK_PI_ALL_CHATS_ENABLED`, history,
+conversation, public search and any enabled Google gate to `false`. Set
+`WORK_PI_ENABLED=false` on the current build to restore the legacy
+path while preserving Pi dedup and preview suppression and continuing transcript cleanup.
+Keep the Pi namespace and D1 records available during rollback. To roll back the whole Worker
+binary while a preview window's input can still be retried, keep legacy replies gated off.
+
+### Google Gemma for triggered prompts
+
+Apply migration `0013` and start with `WORK_PI_GOOGLE_GEMMA_ENABLED=false`.
+Confirm the AI Studio project's free billing tier and Gemma 4 31B quota. Before
+enabling, obtain explicit privacy approval for sending bounded triggered prompts
+and same-chat context from the intended chats to Google. Review the
+[Google Gemma contract](worker.md#google-hosted-gemma-for-triggered-prompts).
+
+Install the provider key from the operator's credential store in the private Work
+service if needed.
+
+```sh
+cd worker
+./node_modules/.bin/wrangler secret put WORK_PI_GOOGLE_GEMMA_API_KEY -c wrangler.work.toml
+```
+
+Provide the value through secure input. Keep reply gates closed for the synthetic
+preview. Submit an `@AI` or `@assist` prompt and a replay, and compare the D1 usage
+ledger for a single Google reservation. Exercise a bounded Workers AI fallback.
+Close the Google gate after a temporary test. Revoke temporary keys in AI Studio
+and remove their secret binding when no approved caller uses them.
+
+### Operator alerts
+
+Apply migration `0014` and review the [operator alert contract](worker.md#operator-alerts)
+and [Work capacity estimates](worker.md#pi-free-tier-projection). Confirm the private
+own-number self-chat address against the linked account and provision it through private Work
+configuration. Keep `WORK_OPERATOR_ALERTS_ENABLED` off until the recipient, caller binding,
+session and remaining monthly egress are verified. Alert delivery requires the existing
+Queue and bridge mutation gates. Work reply and group gates may stay closed. Follow the
+existing private mutation procedure for a controlled verification. Verify the recipient
+and check the content-free log status for missing sessions or a closed gate.
+
+### Hosted Pi preview
+
+Run the CLI locally with the repository's pinned Wrangler dependency and authenticated
+Cloudflare credentials. Set `CLOUDFLARE_ACCOUNT_ID` to the verified account in your machine
+notes. Load the dedicated 64-character preview token from your credential store into
+`WORK_PI_PREVIEW_TOKEN`. Set `WORK_PI_PREVIEW_HOSTED=true`, unset
+`WORK_PI_PREVIEW_SOCKET`, and point `WORK_PI_PREVIEW_ALIASES` at your private alias file.
+The CLI opens an authenticated Wrangler proxy session for the `WORK` service binding in
+`worker/wrangler.preview.toml`, calls `WorkPreviewEntrypoint`, then disposes the session. Work
+keeps `workers_dev` and `preview_urls` disabled and has no public routes. The preview client
+config is used locally and has no deployable Script entry. See
+[Cloudflare remote bindings](https://developers.cloudflare.com/workers/local-development/#remote-bindings).
+
+1. Confirm the active Work and Queue versions and private routes, applied Work D1 migrations,
+   registered `PiWorkJob` SQLite class, relay status and current bridge
+   session. Review account-wide usage and stop at 70% of any free-tier ceiling. Confirm the
+   preview token secret is present by name. Keep all-chats mode off, real JID allowlists empty, reply and relay
+   mutation gates off, and group creation off for the preview.
+2. Run the checkout checks and deploy the private Work build with Pi gates closed before
+   enabling Pi for the preview. Verify the unauthenticated binding returns `404`. Open one
+   short window for the operator's self chat with the exact JID and current session. Inject
+   one fictional message and inspect its result on the private terminal. Verify `synthetic`
+   provenance and no relay effect. For an authorized real bridge preview, check one exact
+   chat at a time. Check `bridge` provenance, the intended recipient and zero sends.
+   Own-account input requires a delivered `notify` upsert with explicit `fromMe`. Keep
+   captures and identifiers out of shared transcripts and logs.
+3. Use the verified exact JIDs for the approved self chat, DM and group in the local alias
+   file. Check the recipient against the current bridge session each time. Leave history,
+   conversation state, public research and selector backends closed unless the case
+   exercises them. Preview and production share the same model, prompts, context, skills,
+   tools, budgets and follow-up semantics; preview only captures the WhatsApp side effect.
+   For a same-chat follow-up, enable conversation state if testing bounded recent context;
+   otherwise stage only the messages required in that window and use a single results read
+   if receipts are already terminal. Allow preview windows to expire before switching the same scopes to
+   live admission. With a session change, refresh the aliases and abort the old run.
+4. Run a [one-shot live canary](worker.md#one-shot-live-canary) after the preview and
+   headroom checks pass. Check the current UTC day D1, DO, AI and relay reservations and
+   expired-object backlog against the [Pi budget](worker.md#pi-free-tier-projection) before
+   opening any gate. Keep all-chats mode off and the legacy allowlist empty. Set the Pi
+   allowlist to the single verified chat, then generate the scoped fingerprint from the exact trigger
+   text in a private file. Include `@AI` or `@assist` in that text and send the exact
+   same text. Give each intended message a fresh random marker, including
+   the follow-up. Set `WORK_PI_LIVE_CANARY` to the CLI's `liveCanary` value.
+
+   ```sh
+   node worker/cli/preview.ts canary <verified-alias> 600 < private-trigger.txt
+   ```
+
+   Open the three reply/mutation gates for the test interval. An incoming-contact test in
+   the approved DM or group needs a message from the intended participant. To test an
+   owner-originated command in an approved chat, append `--from-me` after the TTL.
+   The own-number alias uses that direction by default. Check one terminal receipt
+   and one visible reply. Use a fresh fingerprint for
+   the separate follow-up. Check the remaining AI, request, D1 and relay reservations
+   before each case. Treat an ambiguous send as terminal and inspect evidence before
+   any subsequent send.
+5. At the end of each canary, close reply and relay mutation gates and clear the canary
+   and live and history allowlists, history, conversation state and public flags. End the
+   canary immediately on unexpected output, duplicate effects,
+   scope mismatch or capacity pressure. Disable Pi using the current build to preserve
+   deduplication, preview suppression and retention.
+   Check the resulting gates and active versions. Retain the D1 and DO state for expiry.
+
+For hosted previews the application allows 120 requests and five new windows per UTC day.
+Admissions share the regular Pi job budget. Budget one Work request plus up to one proxy
+request per CLI call, so allow up to 120 extra Worker requests/day over the Work estimate.
+The adapter itself
+adds zero Queue operations, D1 rows, DO requests or GB-s, AI neurons, GCP egress and cloud
+storage. Preview work still spends the underlying [Pi budget](worker.md#pi-free-tier-projection).
+
 ## Rollback
 
 - Bridge: `systemctl disable --now chat-assist-bridge`, remove `LINK_URL` so it cannot open
@@ -270,8 +429,45 @@ validated; the two paths share only the relay credentials and gates.
 
 ## Cost guardrails
 
-The binding ceilings and the 70% escalation rule are in
-[`AGENTS.md`](../AGENTS.md#free-tier-ceilings). This section is the operational budget.
+Zero cost is a hard requirement. Paid capacity or overage requires explicit approval.
+
+### Free-tier ceilings
+
+These are the binding limits on the current free plans, verified 2026-12-13. They are shared
+by everything on the account, so one phase can exhaust a ceiling for the others.
+
+| Platform           | Free ceiling                                                                                   | Notes                                                                               |
+| ------------------ | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Cloudflare Workers | 100,000 requests/day; 10 ms CPU/request; 128 MB memory; 50 subrequests; 6 outgoing connections | Account-wide, resets 00:00 UTC. Over the limit is Error 1027, not a bill            |
+| Cloudflare Queues  | 10,000 operations/day; 24 h retention; 128 KB message                                          | One operation per 64 KB written, read or deleted. A small delivery costs about 3    |
+| D1                 | 5M row reads/day; 100k row writes/day; 5 GB total; 500 MB per database                         | 50 queries per invocation. Over the daily limit queries fail                        |
+| Durable Objects    | 100,000 requests/day; 13,000 GB-s/day; 5 GB SQLite                                             | WebSocket messages count as requests. An idle non-hibernating object burns duration |
+| Workers AI         | 10,000 neurons/day; 300 text requests/min                                                      | Free plan hard-stops. Paid-only models need approval                                |
+| R2                 | 10 GB-month; 1M Class A/month; 10M Class B/month                                               | Overage bills automatically. Enabling R2 needs approval                             |
+| GCP                | 1 e2-micro, 744 h/month; 30 GB standard disk; 1 GB egress/month from North America             | External IPv4, balanced disk, NAT, load balancer, snapshots and log sinks are paid  |
+
+Re-read the official limits below before any change that adds traffic, storage, retries,
+logs, media or model calls, changes infrastructure, or enables a service.
+
+### Budget and escalation rule
+
+1. **Estimate first.** Every change that adds load includes an estimate: Workers requests/day,
+   Queue operations/day, D1 rows/day, DO requests and GB-s/day, AI neurons/day, egress and
+   storage.
+2. **Review at 70%.** When projected or observed account usage reaches 70%, re-read the
+   official limits and review capacity with the operator before increasing traffic or
+   enabling features. Protect resources with paid overage using the existing working and
+   hard limits. For confirmed hard-stop free services, 70% is a review threshold for rollout.
+   Work reports quota pressure, exhaustion and rejections through its
+   [operator self-chat alert path](worker.md#operator-alerts).
+3. **Escalate.** Raise it with the parent session or supervising subagent, and with the user
+   when the trade-off changes scope, cost or reliability. Do not silently degrade behavior.
+4. **Fail closed.** Optimize usage or use a verified free alternative before imposing an
+   application cap. Prefer `429`/`503` or paused intake over overage. Never upgrade a plan,
+   enable a paid model, add an external IPv4, NAT, load balancer, snapshot or log sink, or
+   accept R2 overage without explicit approval.
+5. **No proof, no change.** Alerts and billing kill-switches are backstops, not guarantees.
+   If the change cannot be shown to stay inside the ceiling, stop.
 
 Verified 2026-12-13 against the official pages:
 
@@ -293,14 +489,9 @@ Budget math:
   one-minute poll alone is 1,440/day.
 - **Durable Objects:** an always-on 128 MB object is about 11,059 GB-s/day, 85% of the 13,000
   free duration. Use the WebSocket Hibernation API; never pin an idle object.
-- **D1:** 100,000 writes/day is the first limit to hit under chat volume. The Phase 3 slice
-  self-caps at 30,000 writes/day and budgets 12 writes per job; 200 jobs/day is about 2,400
-  writes before envelope markers and retention. Batch writes; move history to R2 or a bounded
-  cache if it grows.
-- **Workers AI:** 10,000 neurons/day. The Phase 3 slice caps at 7,000, reserves 25 neurons
-  per call and allows at most 200 jobs/day (≤5,000 reserved). A measured granite call at the
-  slice's input/output caps is about 3–4 neurons. Check the model's neuron cost before
-  enabling it or raising any cap.
+- **D1 and Workers AI:** See [Work budgets](worker.md#budgets-and-free-tier) for reservations
+  under the account-wide 100,000 D1 write and 10,000 Workers AI neuron free limits. Review
+  account-wide usage at the 70% rollout threshold.
 - **GCP:** 1 GB/month egress. The installed guard enforces 700 MiB app plus 32 MiB SSH; that
   is the hard cutoff, not the 70% line. Until the billing unit is confirmed, treat 1 GB as the
   smaller decimal reading (668 MiB at 70%), so the app's working share is 636 MiB after the
@@ -345,24 +536,9 @@ the lower one.
 
 If a change cannot be shown to stay inside these numbers, stop and escalate before deploying.
 
-### Phase 3 work slice (2026-12-13)
+### Phase 3 work and alert traffic
 
-The work Worker is internal, so it adds no public fetch traffic. At the 200-job/day cap:
-
-| Resource | Estimate | Free ceiling / self-cap |
-| --- | --- | --- |
-| Workers requests | ~200 handoffs + 24 cron + health checks | <1% of 100,000/day |
-| Queue operations | unchanged (~3 per small delivery) | shared Phase 2 budget |
-| D1 writes | ~5,200/day (12/job + 4/envelope + retention ≤2,000) | ~5% of 100,000; ~17% of the 30,000 self-cap |
-| D1 reads | ~6,000/day | <1% of 5M |
-| Workers AI | ≤5,000 reserved; ~700 measured | 50% of 10,000 free; 7,000 self-cap |
-| Durable Objects | 0 new | — |
-| R2 | 0 | — |
-| D1 storage | ~6 MB at 200 jobs/day × 30 days | <1% of 5 GB |
-| Logs | ~2–4 lines/event; ~2 MB/day at 500 events | <1% of 0.5 GB/day |
-| GCP egress | unchanged by Phase 3 | existing bridge budget |
-
-The slice's caps are themselves at or below the platform 70% lines: 7,000 neurons is 70% of
-the 10,000 free neurons, 30,000 D1 writes is 30% of the 100,000 free writes, and 200 jobs/day
-is a self-imposed volume cap. Hitting any cap stops the slice; re-estimate and escalate
-before raising one.
+The [Work capacity projection](worker.md#pi-free-tier-projection) covers the application
+ledgers, Pi, legacy replies, Google Gemma and alerts. Add its estimate to existing
+Queue, bridge and account traffic. Include echo events and retries in the estimate and
+check the monthly egress guard before opening mutation gates.

@@ -41,11 +41,7 @@ contract; it must not import the other phase's internals.
   WhatsApp can re-emit the same message under a new event ID.
 - **No secrets on the wire to the browser.** The Worker holds the bridge relay and bridge
   operator credentials; the browser holds neither.
-- **Free-tier ceilings are design constraints.** Estimate against the table in
-  [`AGENTS.md`](../AGENTS.md#free-tier-ceilings). At 70% of a ceiling, stop and escalate.
-  Fail closed instead of overage, and never auto-upgrade.
-- **No paid resource without approval.** No paid Cloudflare plan, paid model, paid GCP
-  resource, external IPv4, NAT, load balancer, snapshot or log sink.
+- **Zero-cost operation.** Follow the [cost guardrails](deployment.md#cost-guardrails).
 
 ## Data ownership
 
@@ -57,8 +53,8 @@ contract; it must not import the other phase's internals.
 | Subscribed events in flight | Cloudflare Queue | 24-hour retention on Workers Free |
 | Queue receipts | Durable Object | Deduplication by envelope ID and body digest |
 | Work jobs and daily caps | D1 | Additive `work_*` schema; effect idempotency by session + message key |
-| AI settings, jobs, short memory | D1 | Phase 3 job schema exists; tools, context and memory are not built |
-| Chat history, search | Not implemented | Phase 3 must add D1/R2 or on-demand bridge history |
+| AI settings, jobs, short memory | D1 | Phase 3 schema exists; legacy jobs plus opt-in checkout Pi history, conversation state and public usage are local only |
+| Chat history, search | D1 (checkout) | Opt-in Pi captures by scope and 24 h expiry; no bridge archive. Public research uses Tavily plus a bounded page read |
 | Media | Not implemented | Phase 3 must add R2 or direct CDN retrieval |
 
 ## Current vs target
@@ -67,6 +63,8 @@ The bridge and queue are live: the new bridge is the only WhatsApp socket, and t
 Worker accepts five signed events, records receipts and hands live text upserts to Phase 3.
 The first Phase 3 slice is deployed as `chat-assist-work` with AI enabled but both reply gates
 off: it creates durable jobs, makes one pinned Workers AI call, stores the reply and stops at
-`ready`. It has no tools, context retrieval, history or media yet. The old AI Worker remains
-deployed as `whatsapp-ai-worker` for rollback. See [`status.md`](status.md) for the exact
-state and blockers.
+`ready`. The checkpoint adds opt-in Pi Durable with repo skills (`load_skill`), the bounded
+`execute` DAG for history and public research, expiring same-chat conversation state, the
+preview API and one-shot canary; all gates default off and its migrations and DO class are not
+deployed yet. Media is not built. The old AI Worker remains deployed as `whatsapp-ai-worker`
+for rollback. See [`status.md`](status.md) for the exact state and blockers.

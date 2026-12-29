@@ -18,7 +18,7 @@ A code change that alters behavior without a doc update is incomplete.
 ## Rules
 
 - Any design or contract that adds traffic, storage, retries, logs, media or model calls
-  includes a free-tier estimate against the root `AGENTS.md` ceilings.
+  includes a free-tier estimate using the [cost guardrails](deployment.md#cost-guardrails).
 - Link, do not duplicate. One source of truth per topic.
 - Delete superseded docs instead of keeping history in `docs/`. Git history is enough.
 - `status.md` is the only current-state page.

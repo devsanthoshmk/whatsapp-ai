@@ -32,7 +32,9 @@ test('API rejects unauthorized and invalid input, and survives restart without r
   const makeApi = () => createApi({
     token,
     store,
-    socket: () => ({ async sendMessage() { sent++; return { key, message: { conversation: 'test' } } } }) as unknown as WASocket,
+    socket: () => ({ async sendMessage(_jid: string, _content: unknown, options: { messageId: string }) {
+      assert.match(options.messageId, /^3EB0CA55A157[A-F0-9]{28}$/)
+      sent++; return { key, message: { conversation: 'test' } } } }) as unknown as WASocket,
     status: () => connected ? 'open' : 'close',
   })
   const headers = {

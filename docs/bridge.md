@@ -76,6 +76,10 @@ Send `Authorization: Bearer <BRIDGE_TOKEN>` on every request. All responses are
 | `GET /v1/subscriptions` | Webhook configuration and per-event `allowed` / `subscribed` state. |
 | `PUT/DELETE /v1/subscriptions/:event` | Idempotent subscribe/unsubscribe; persisted; no body. |
 
+For `messages.text`, the bridge generates the WhatsApp ID before sending. It uses
+`3EB0CA55A157` followed by 28 random hexadecimal digits. Work uses this reserved
+format to skip outgoing echoes even if they arrive before the operation returns.
+
 Example: `POST /v1/operations/messages.text` with
 `{"jid":"<user-or-group-jid>","text":"hello"}`. A success returns
 `{"result":{"key":{...}}}`. A void operation returns `{"result":null}`. HTTP 200 means the

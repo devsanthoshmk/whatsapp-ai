@@ -119,10 +119,10 @@ export async function consumeMessages(
               // delivery is retried, and already-admitted chunks replay their stored outcome
               // instead of creating jobs or calling the model again.
               failed ??= handoff
-              if (handoff.retryAfterSeconds !== undefined) {
-                retryAfterSeconds = Math.max(
-                  retryAfterSeconds ?? 0, handoff.retryAfterSeconds,
-                )
+              if (handoff.retryAfterSeconds !== undefined &&
+                handoff.retryAfterSeconds > (retryAfterSeconds ?? 0)) {
+                retryAfterSeconds = handoff.retryAfterSeconds
+                failed = handoff
               }
               continue
             }

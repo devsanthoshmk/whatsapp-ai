@@ -6,6 +6,7 @@ export const WORK_TIMEOUT_MS = 25_000
 export const MAX_WORK_RESPONSE_BYTES = 8 * 1024
 /** A work_incomplete handoff may be blocked by a live 60-second job lease. */
 export const WORK_INCOMPLETE_RETRY_SECONDS = 30
+export const WORK_RESOURCE_RETRY_SECONDS = 3_600
 
 /**
  * Only these fixed codes may leave the work Worker and reach a log line. An arbitrary
@@ -17,6 +18,7 @@ const WORK_CODES: ReadonlySet<string> = new Set([
   'daily_cap',
   'daily_d1_cap',
   'internal',
+  'pi_resource_budget',
   'invalid_envelope',
   'invalid_json',
   'invalid_shape',
@@ -100,7 +102,7 @@ export function createWorkClient(fetcher: Fetcher | undefined): WorkHandoff | un
           jobs,
           ...(code === 'work_incomplete'
             ? { retryAfterSeconds: WORK_INCOMPLETE_RETRY_SECONDS }
-            : {}),
+            : code === 'pi_resource_budget' ? { retryAfterSeconds: WORK_RESOURCE_RETRY_SECONDS } : {}),
         }
       } catch {
         return { ok: false, status: 0, code: 'work_unreachable', jobs: 0 }

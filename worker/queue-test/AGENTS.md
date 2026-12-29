@@ -1,29 +1,22 @@
 # Queue agent rules (Phase 2)
 
-Read the root `AGENTS.md` first. This package is signed intake, Queue retries, dead-letter and
-the receipt Durable Object. It must not run AI, tools or replies; those are Phase 3.
+These rules apply to `worker/queue-test/`. Read the [Queue contract](../../docs/queue.md)
+before changing intake, delivery or handoff behavior.
 
-## Docs are part of done
-
-Before you finish any change here:
-
-- Intake, retry, DLQ or receipt contract → update `docs/queue.md`.
-- Signature or event shape change → update `docs/bridge.md` and coordinate with Phase 1.
-- Built or live deployment state → update `docs/status.md`.
-- Doc added, removed or renamed → update `docs/README.md`.
-- No doc needed? Say so explicitly in the final response.
-
-## Rules
-
-- Queue operations are the binding limit: about 3 per small delivery. Estimate retries,
-  dead-letter and extra consumers against the root `AGENTS.md` ceiling and stop at 70%.
-- Acknowledge only after the durable receipt/effect exists.
-- Deduplicate envelopes by ID; Phase 3 deduplicates effects by message key.
-- The bridge → queue hop is lossy. Never describe it as lossless.
-- Do not log payloads or secrets.
-- Keep the legacy archive route only as a rollback shadow; it is metadata-only.
+- Keep Queue responsible for acceptance, retries, dead-letter and handoff. Work owns
+  AI, tools and replies.
+- When changing the consumer, acknowledge only after its durable effect and
+  checkpoint exist. Follow the [consumer contract](../../docs/queue.md#consumer-contract)
+  for envelope deduplication and retries.
+- When changing the signature or event shape, check the
+  [Bridge contract](../../docs/bridge.md#signed-webhook-delivery) and update it if
+  the shared contract changes.
+- When changing the legacy archive route, preserve its metadata-only rollback scope.
+  See [Live routes](../../docs/queue.md#live-routes).
 
 ## Checks
+
+For code changes, run from `worker/queue-test/` before handing back.
 
 ```sh
 npm run typecheck

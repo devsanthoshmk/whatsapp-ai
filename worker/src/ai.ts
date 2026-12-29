@@ -33,10 +33,17 @@ export interface AiRunner {
   run(request: AiRequest): Promise<AiResult>
 }
 
-export class AiCallError extends Error {
-  readonly code: 'ai_failed' | 'ai_timeout'
+export function isAiRateLimit(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const { status, code } = error as Record<string, unknown>
+  const providerCodes = [429, '429', 3036, '3036', 3040, '3040']
+  return status === 429 || providerCodes.some(value => code === value)
+}
 
-  constructor(code: 'ai_failed' | 'ai_timeout') {
+export class AiCallError extends Error {
+  readonly code: 'ai_failed' | 'ai_timeout' | 'ai_rate_limit'
+
+  constructor(code: 'ai_failed' | 'ai_timeout' | 'ai_rate_limit') {
     super(code)
     this.name = 'AiCallError'
     this.code = code
@@ -116,7 +123,12 @@ function readText(value: unknown): string | undefined {
  * contract, and this slice uses exactly one. The timeout bounds the wait; the binding call
  * itself may finish later and is ignored.
  */
-export function createAiRunner(binding: AiBinding, timeoutMs: number): AiRunner {
+export function createAiRunner(
+  binding: AiBinding, timeoutMs: number, options?: { chatCompletions: true },
+): AiRunner {
+  const outputLimit = options?.chatCompletions
+    ? { max_completion_tokens: MAX_OUTPUT_TOKENS, store: false }
+    : { max_tokens: MAX_OUTPUT_TOKENS }
   return {
     async run(request) {
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -128,14 +140,14 @@ export function createAiRunner(binding: AiBinding, timeoutMs: number): AiRunner 
         response = await Promise.race([
           binding.run(request.model, {
             messages: request.messages,
-            max_tokens: MAX_OUTPUT_TOKENS,
+            ...outputLimit,
             temperature: 0.4,
           }),
           timeout,
         ])
       } catch (error) {
         if (error instanceof AiCallError) throw error
-        throw new AiCallError('ai_failed')
+        throw new AiCallError(isAiRateLimit(error) ? 'ai_rate_limit' : 'ai_failed')
       } finally {
         if (timer !== undefined) clearTimeout(timer)
       }

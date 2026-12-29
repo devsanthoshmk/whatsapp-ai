@@ -7,9 +7,10 @@
 # wrangler.toml in this directory. Never deploy that file from this checkout.
 
 name = "chat-assist-work"
-main = "src/index.ts"
+main = "src/entry.ts"
 compatibility_date = "2026-11-01"
 workers_dev = false
+compatibility_flags = ["nodejs_compat"]
 preview_urls = false
 
 [[d1_databases]]
@@ -30,7 +31,35 @@ service = "chat-assist-event-queue"
 # workers.dev fetch, only through this internal service binding.
 entrypoint = "WorkRelayEntrypoint"
 
+[[durable_objects.bindings]]
+name = "PI_JOBS"
+class_name = "PiWorkJob"
+
+[[migrations]]
+tag = "pi-work-v1"
+new_sqlite_classes = ["PiWorkJob"]
+
 [vars]
+WORK_PI_ENABLED = "false"
+WORK_PI_GOOGLE_GEMMA_ENABLED = "false"
+# Explicit production opt-in for ordinary DMs and groups. Off by default.
+WORK_PI_ALL_CHATS_ENABLED = "false"
+WORK_PI_JID_ALLOWLIST = ""
+WORK_PI_LIVE_CANARY = ""
+WORK_PI_HISTORY_ENABLED = "false"
+WORK_PI_HISTORY_JID_ALLOWLIST = ""
+# Minimal 24 h same-chat conversation state for follow-ups. Off by default.
+WORK_PI_CONVERSATION_ENABLED = "false"
+# Tavily Free public research (search + bounded page read). Default requires TAVILY_API_KEY
+# as a secret; WORK_PI_TAVILY_KEYLESS permits keyless use only for synthetic previews.
+WORK_PI_PUBLIC_SEARCH_ENABLED = "false"
+WORK_PI_TAVILY_KEYLESS = "false"
+# Skill selector backend: native (catalog fallback), clef (approved private Workers AI),
+# or gemini (public/synthetic only). Selector models stay disabled until verified.
+WORK_PI_SKILL_SELECTOR = "native"
+WORK_PI_SKILL_SELECTOR_APPROVED = "false"
+WORK_PI_GEMINI_DECISIONS_VERIFIED = "false"
+
 # Fail closed: no reply leaves this Worker until an operator changes both gates.
 REPLY_ENABLED = "false"
 
@@ -40,11 +69,13 @@ GROUP_TOOL_ENABLED = "false"
 
 AI_MODEL = "@cf/ibm-granite/granite-4.0-h-micro"
 
-# Self-imposed free-tier budgets. AI stays at 70% of the 10,000 neuron/day free ceiling;
-# D1 writes stay at 30% of 100,000/day. Both are hard stops, not alerts.
-MAX_AI_NEURONS_PER_DAY = "7000"
-MAX_D1_WRITES_PER_DAY = "30000"
-MAX_JOBS_PER_DAY = "200"
+# Application reservations under shared free ceilings.
+MAX_AI_NEURONS_PER_DAY = "9000"
+MAX_D1_WRITES_PER_DAY = "90000"
+MAX_JOBS_PER_DAY = "2000"
+
+# Configure the verified own-number JID privately as WORK_OPERATOR_ALERT_JID.
+WORK_OPERATOR_ALERTS_ENABLED = "false"
 # Hard cap for the private groups.create tool. Each relay attempt, including a replay or a
 # failed attempt, reserves one usage row before the call.
 MAX_GROUP_TOOLS_PER_DAY = "50"

@@ -113,7 +113,8 @@ The consumer is event-agnostic:
 5. Ack only when the receipt is `recorded`/`duplicate` **and** every handoff chunk reports
    `accepted: true`. Retry a receipt conflict, a malformed body, a failed receipt write or a
    failed/unaccepted handoff. A `work_incomplete` handoff asks the broker for a 30-second
-   delay, because a live job lease can be holding the work.
+   delay, because a live job lease can be holding the work. A `pi_resource_budget` handoff
+   keeps the fixed reason and delays its next attempt by one hour to avoid rapid retries.
 6. After the fourth attempt the broker moves the message to the dead-letter queue; log
    `event_retry_exhausted` but do not claim the transfer happened.
 7. Do no AI, tool, media or reply work. That is Phase 3.
@@ -332,9 +333,9 @@ envelope up to five items and at most eight chunks per delivery), one D1 job wri
 and, when replies are enabled, one relay request per send attempt. A `groups.create` tool call
 is one internal work Worker request plus one private relay request and one D1 usage write; it
 is not a queue path. The worst-case Phase 3 estimate is in
-[`worker.md`](worker.md#budgets-and-free-tier): ~5,200 D1 writes/day and ≤5,000 reserved AI
-neurons/day at the 200-job cap. Keep the account on Workers Free for a zero-cost rollout and
-verify current limits at rollout.
+[`worker.md`](worker.md#pi-free-tier-projection) and the current caps are in
+[`worker.md`](worker.md#budgets-and-free-tier). Keep the account on Workers Free for a
+zero-cost rollout and verify current limits at rollout.
 
 ## Local run
 

@@ -1,4 +1,5 @@
 import { proto } from '@whiskeysockets/baileys'
+import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { Readable } from 'node:stream'
 import type { AnyMessageContent, MiscMessageGenerationOptions, WAMessage, WAMessageKey, WASocket } from '@whiskeysockets/baileys'
@@ -100,6 +101,7 @@ const change = custom
 function send<F extends z.ZodRawShape>(
   fields: F,
   content: (input: z.output<z.ZodObject<F>>) => AnyMessageContent,
+  makeMessageId?: () => string,
 ) {
   return custom({ jid, ...fields }, async (socket, input, store) => {
     // Zod cannot simplify the generic intersection, although these fields are fixed by this schema.
@@ -112,6 +114,7 @@ function send<F extends z.ZodRawShape>(
       groupStatus: data.groupStatus,
       statusMentions: data.statusMentions,
       newsletterSubscriberOnly: data.newsletterSubscriberOnly,
+      ...(makeMessageId && { messageId: makeMessageId() }),
       mediaUploadTimeoutMs: 15000,
       ...(data.jid === 'status@broadcast' ? { statusJidList: data.audience } : {}),
     }
@@ -193,7 +196,9 @@ async function storedMessage(store: MessageCache, key: WAMessageKey): Promise<WA
 
 export const operations = {
   'messages.text': send({ text, mentions: people.optional(), ...postOptions },
-    ({ text, mentions }) => ({ text, mentions })),
+    ({ text, mentions }) => ({ text, mentions }),
+    // Reserve a Baileys-shaped ID before send so Work can identify even an early echo.
+    () => '3EB0CA55A157' + randomBytes(14).toString('hex').toUpperCase()),
   'messages.location': send({ latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180), ...quoteAndAudience },
     ({ latitude, longitude }) => ({ location: { degreesLatitude: latitude, degreesLongitude: longitude } })),
   'messages.poll': send({ name: short, values: z.array(short).min(2).max(12), selectableCount: z.number().int().min(1).max(12), ...postOptions },

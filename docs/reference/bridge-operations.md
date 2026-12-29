@@ -55,7 +55,7 @@ Quote, forward, message-invite acceptance, download and media refresh resolve th
 
 | Operation | Baileys method |
 | --- | --- |
-| `messages.text` | `sendMessage` |
+| `messages.text` | `sendMessage` with a [bridge-generated message ID](../bridge.md) |
 | `messages.location` | `sendMessage` |
 | `messages.poll` | `sendMessage` |
 | `messages.image-poll` | `sendMessage` |

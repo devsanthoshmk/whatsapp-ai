@@ -6,6 +6,11 @@ import type { WorkConfig } from './config.ts'
 import { createAiRunner } from './ai.ts'
 import { parseHandoffEnvelope, readBoundedJson } from './envelope.ts'
 import { logger } from './log.ts'
+import { purgeConversation, purgePublicUsage } from './pi-conversation.ts'
+import { reservePiResources } from './pi-budget.ts'
+import { purgeHistory } from './pi-history.ts'
+import { observeOperatorSession, purgeOperatorAlerts, reportOperatorBudgets } from './operator-alerts.ts'
+import { handlePiHandoff, handlePiPreview, legacyAfterPi, purgePi } from './pi-admission.ts'
 import { createRelaySender } from './reply.ts'
 import { purgeExpired, reserveGroupTool } from './repository.ts'
 import { processEnvelope, recoverJobs, summaryLogFields } from './run.ts'
@@ -21,11 +26,27 @@ function json(value: unknown, status = 200): Response {
   })
 }
 
-function depsFor(env: WorkEnv, config: WorkConfig) {
+function depsFor(env: WorkEnv, config: WorkConfig, ctx?: ExecutionContext) {
+  const reportBudget = (reason: 'Workers AI budget' | 'Workers AI rate limit' | 'Legacy admission' | 'Pi relay') => {
+    const check = reportOperatorBudgets(env, Date.now(), reason)
+    if (!ctx) return check
+    ctx.waitUntil(check)
+    return Promise.resolve()
+  }
+  const sender = config.replyEnabled ? createRelaySender(env.RELAY, env.RELAY_CALLER_KEY) : null
   return {
     config,
+    reportBudget,
     ai: createAiRunner(env.AI, AI_TIMEOUT_MS),
-    relay: config.replyEnabled ? createRelaySender(env.RELAY, env.RELAY_CALLER_KEY) : null,
+    relay: sender && {
+      async send(target: Parameters<typeof sender.send>[0]) {
+        if (!await reservePiResources(env, 'relay', Date.now())) {
+          await reportBudget('Pi relay')
+          return { kind: 'gate_closed' as const, code: 'relay_budget_exhausted' }
+        }
+        return sender.send(target)
+      },
+    },
     logger,
     now: () => Date.now(),
     newId: () => crypto.randomUUID(),
@@ -69,7 +90,7 @@ function stoppedStatus(code: string): number {
  * relay, so the route has a hard daily bound.
  */
 async function handleGroupCreate(
-  request: Request, env: WorkEnv, config: WorkConfig,
+  request: Request, env: WorkEnv, config: WorkConfig, ctx?: ExecutionContext,
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return new Response(null, { status: 405, headers: { Allow: 'POST' } })
@@ -105,7 +126,12 @@ async function handleGroupCreate(
   } catch {
     return toolFailure('retry', 'schema_missing', 503, true)
   }
-  if (!reserved) return toolFailure('rejected', 'daily_group_tool_cap', 429)
+  if (!reserved) {
+    const report = reportOperatorBudgets(env, now, 'Group creation')
+    if (ctx) ctx.waitUntil(report)
+    else await report
+    return toolFailure('rejected', 'daily_group_tool_cap', 429)
+  }
 
   const result = await creator.create(input.value, sessionId, idempotencyKey)
   if (result.kind === 'created') {
@@ -122,7 +148,7 @@ async function handleGroupCreate(
  * consumer through the WORK service binding. Nothing here is browser-facing.
  */
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx?: ExecutionContext) {
     const url = new URL(request.url)
     const config = readConfig(env)
 
@@ -144,7 +170,15 @@ export default {
     }
 
     if (url.pathname === '/v1/tools/groups.create') {
-      return handleGroupCreate(request, env, config)
+      return handleGroupCreate(request, env, config, ctx)
+    }
+
+    if (['/v1/pi/preview/sessions', '/v1/pi/preview/events', '/v1/pi/preview/results'].includes(url.pathname)) {
+      try {
+        return await handlePiPreview(request, env, url.pathname, ctx)
+      } catch {
+        return json({ code: 'internal', retryable: true }, 503)
+      }
     }
 
     if (url.pathname !== '/v1/handoff') return new Response(null, { status: 404 })
@@ -164,10 +198,21 @@ export default {
       return json({ accepted: false, code: parsed.code }, 400)
     }
 
-    const deps = depsFor(env, config)
+    const deps = depsFor(env, config, ctx)
+    await observeOperatorSession(env, parsed.value, Date.now())
 
     try {
-      const summary = await processEnvelope(env.DB, parsed.value, deps)
+      if (env.WORK_PI_ENABLED === 'true') {
+        const summary = await handlePiHandoff(env, parsed.value, ctx)
+        if (ctx && summary.created) ctx.waitUntil(reportOperatorBudgets(env, Date.now()))
+        return json(summary, summary.code === 'pi_resource_budget' ? 429 : 200)
+      }
+      const envelope = await legacyAfterPi(env, parsed.value)
+      if (!envelope) {
+        return json({ accepted: true, created: 0, duplicates: 0, skipped: parsed.value.itemCount, states: [] })
+      }
+      const summary = await processEnvelope(env.DB, envelope, deps)
+      if (ctx && summary.created) ctx.waitUntil(reportOperatorBudgets(env, Date.now()))
       logger.info('work_handoff', {
         name: parsed.value.event,
         items: parsed.value.items.length,
@@ -182,14 +227,22 @@ export default {
   },
   async scheduled(_controller, env, ctx) {
     const config = readConfig(env)
-    const deps = depsFor(env, config)
+    const deps = depsFor(env, config, ctx)
     ctx.waitUntil((async () => {
       const now = Date.now()
+      await reportOperatorBudgets(env, now)
+      await purgeOperatorAlerts(env, now).catch(() => logger.warn('work_operator_alert', { code: 'purge_failed' }))
+      await purgePi(env, now).catch(() => logger.warn('pi_retention_failed', { code: 'internal' }))
+      if (env.PI_JOBS) {
+        await purgeHistory(env.DB, now).catch(() => logger.warn('pi_history_retention_failed', { code: 'internal' }))
+        await purgeConversation(env.DB, now).catch(() => logger.warn('pi_context_retention_failed', { code: 'internal' }))
+        await purgePublicUsage(env.DB, now).catch(() => logger.warn('pi_context_retention_failed', { code: 'internal' }))
+      }
       const purged = await purgeExpired(
         env.DB, now, now - RETENTION_MS, now - PURGE_PENDING_MS, PURGE_LIMIT,
       ).catch(() => false)
       if (purged) logger.info('work_retention', {})
-      const count = await recoverJobs(env.DB, deps)
+      const count = env.WORK_PI_ENABLED === 'true' ? 0 : await recoverJobs(env.DB, deps)
       if (count > 0) logger.info('work_recovery', { jobs: count })
     })().catch(() => {
       logger.warn('work_recovery_failed', { code: 'internal' })
