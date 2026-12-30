@@ -21,19 +21,17 @@ The Bridge recipient guard and optional sender metadata passed type checking and
 Queue bundle was checked to confirm it ignores the optional fields. The egress
 timer, nftables quotas, December ledger and cutoff flags passed preflight.
 
-Activation is blocked on the Cloud Billing precondition. The project reports
-`billingEnabled: true` while both the CLI and the Cloud Billing API report
-`open: false` for its linked account. Account-level free-tier eligibility could
-not be confirmed. The active Bridge service was not restarted. The staged build
+The linked Cloud Billing account now reports `open: true` and the project reports
+`billingEnabled: true`. Verify account-wide free-tier headroom before activating
+the release. The active Bridge service was not restarted. The staged build
 is under `/opt/chat-assist-bridge/operator-alert-20261229.stage`. A verified
 copy of the live artifact is at `/opt/chat-assist-bridge/dist.pre-operator-alert-20261229`
 for rollback after a future activation. Live reconnect and guard verification
 remain pending.
 
-The held Bridge code, tests and contract are on
+The Bridge code, tests and contract were merged into `main` from
 [`hold/bridge-operator-alerts-and-metadata`](https://github.com/devsanthoshmk/whatsapp-ai/tree/hold/bridge-operator-alerts-and-metadata).
-Once the linked billing account is active and free-tier capacity is verified, bring
-that branch up to date with `main`, run the Bridge checks, and follow the
+Once free-tier capacity is verified, follow the
 [Bridge rollout and rollback procedure](deployment.md#phase-1--bridge).
 Verify that the existing WhatsApp session reconnects, the live guard rejects a
 mismatched recipient, and Queue receives the optional metadata before enabling
