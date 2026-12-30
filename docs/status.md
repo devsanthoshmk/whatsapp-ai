@@ -4,38 +4,32 @@
 **Source of truth:** this page. Phase contracts are in [`bridge.md`](bridge.md),
 [`queue.md`](queue.md) and [`worker.md`](worker.md).
 
-**Last verified:** 2026-12-29 UTC for the Bridge, Queue and Work rollout.
+**Last verified:** 2026-12-30 UTC for the Bridge, Queue and Work rollout.
 
 ## Success reaction before reply deployed
 
-Work version `0b0b93e7-fbcb-4b8a-affc-8927f601cd81` serves 100% of traffic with
+Work version `0b0b93e7-fbcb-4b8a-affc-8927f601cd81` introduced this behavior with
 the same bindings as its predecessor. Work attempts ✨ before sending reply text.
 Type checking and all 125 Work tests passed, including a relay order check.
 WhatsApp phone display remains unverified. Restore Work
 `13412d88-af43-4337-8566-5355779e5ad2` to roll back.
 
-## Bridge operator alert rollout staged 2026-12-29 UTC
+## Bridge metadata and guarded failure alerts deployed 2026-12-30 UTC
 
-The Bridge recipient guard and optional sender metadata passed type checking and all
-23 Bridge tests. The staged build passed a no-send guard probe on the VM. The live
-Queue bundle was checked to confirm it ignores the optional fields. The egress
-timer, nftables quotas, December ledger and cutoff flags passed preflight.
+The linked billing account is active. Bridge is running the build on `main` with
+the saved contact and group metadata and the operator alert recipient guard. All
+23 Bridge tests passed. After restart, the same WhatsApp session and Queue link
+reconnected. The live guard returned HTTP 403 for a mismatched recipient and
+accepted a content-free send to the linked account's self-chat.
 
-The linked Cloud Billing account now reports `open: true` and the project reports
-`billingEnabled: true`. Verify account-wide free-tier headroom before activating
-the release. The active Bridge service was not restarted. The staged build
-is under `/opt/chat-assist-bridge/operator-alert-20261229.stage`. A verified
-copy of the live artifact is at `/opt/chat-assist-bridge/dist.pre-operator-alert-20261229`
-for rollback after a future activation. Live reconnect and guard verification
-remain pending.
+Work version `bbbcd07b-3ea6-437d-b7a3-29de67d2dd02` serves 100% of traffic with
+`WORK_PI_FAILURE_ALERTS_ENABLED=true`. The remaining bindings and the Queue release
+were preserved. A live enriched handoff, an actual Work-generated failure alert,
+and phone display of the probe remain unverified.
 
-The Bridge code, tests and contract were merged into `main` from
-[`hold/bridge-operator-alerts-and-metadata`](https://github.com/devsanthoshmk/whatsapp-ai/tree/hold/bridge-operator-alerts-and-metadata).
-Once free-tier capacity is verified, follow the
-[Bridge rollout and rollback procedure](deployment.md#phase-1--bridge).
-Verify that the existing WhatsApp session reconnects, the live guard rejects a
-mismatched recipient, and Queue receives the optional metadata before enabling
-private failure alerts through the [Work rollout procedure](deployment.md#operator-alerts).
+For rollback, restore Work `0b0b93e7-fbcb-4b8a-affc-8927f601cd81` before restoring
+the Bridge artifact at `/opt/chat-assist-bridge/dist.before-operator-alert-1798652204`
+and restarting the Bridge. Follow the [Bridge rollout and rollback procedure](deployment.md#phase-1--bridge).
 
 ## Queue optional metadata forwarding deployed 2026-12-29 UTC
 
@@ -47,10 +41,9 @@ Both queues were empty after promotion. The authenticated relay reported the
 same open Bridge session, a read-only relay operation returned 200, and the
 public mutation path returned 404.
 
-The current Bridge can omit the optional metadata. Queue tests cover forwarding
-and stable chunk identity with and without it. A live enriched handoff remains
-unverified until the Bridge build is activated. To roll back this Queue update,
-restore `70c90aff-97ff-4ca1-b66e-32ba0fab8a75`.
+Queue tests cover forwarding and stable chunk identity with and without the optional
+metadata. To roll back this Queue update, restore
+`70c90aff-97ff-4ca1-b66e-32ba0fab8a75`.
 
 ## Google Gemma synthetic diagnostics deployed 2026-12-29 UTC
 
@@ -176,7 +169,7 @@ model-markup changes add no migration.
   `WORK_PI_PUBLIC_SEARCH_ENABLED=true`, `WORK_PI_GOOGLE_GEMMA_ENABLED=true`,
   `REPLY_ENABLED=true`.
 - `GROUP_TOOL_ENABLED=false`, `WORK_OPERATOR_ALERTS_ENABLED=true`,
-  `WORK_PI_FAILURE_ALERTS_ENABLED=false`,
+  `WORK_PI_FAILURE_ALERTS_ENABLED=true`,
   `WORK_PI_SKILL_SELECTOR=native`, `WORK_PI_SKILL_SELECTOR_APPROVED=false`,
   `WORK_PI_GEMINI_DECISIONS_VERIFIED=false`, `WORK_PI_TAVILY_KEYLESS=false`.
 - Budget defaults: `MAX_AI_NEURONS_PER_DAY=9000`, `MAX_D1_WRITES_PER_DAY=90000`,
